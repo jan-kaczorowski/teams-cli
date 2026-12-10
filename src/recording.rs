@@ -459,6 +459,7 @@ mod tests {
             next_offset: None,
             truncated: next_cursor.is_some(),
             source: Some("desktop_cache"),
+            partial: None,
             viewer: None,
         }
     }

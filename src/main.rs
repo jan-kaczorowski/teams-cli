@@ -216,6 +216,30 @@ async fn dispatch(cli: Cli, out: Output) -> Result<(), AppError> {
         }
         Command::Messages {
             command:
+                MessagesCommand::Search {
+                    query,
+                    limit,
+                    offset,
+                    fields,
+                },
+        } => {
+            graph::validate_message_search(&query, limit, offset)?;
+            graph::field_names(fields.as_deref())?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if desktop::personal::dedicated_profile(&config::load(profile_arg)?.1) {
+                return Err(AppError::Unsupported(
+                    "Global message search is unavailable for rendered-row browser profiles; use Graph or a cache-backed desktop profile".into(),
+                ));
+            }
+            let mut result = client(profile_arg)
+                .await?
+                .search_messages(&query, limit, offset)
+                .await?;
+            graph::select_fields(&mut result, fields.as_deref())?;
+            out.value(&result, || render::search_messages(&result))
+        }
+        Command::Messages {
+            command:
                 MessagesCommand::Status {
                     chat,
                     client_message_id,
@@ -1772,7 +1796,7 @@ fn capabilities(out: Output) -> Result<(), AppError> {
         "backends":schema::backend_capabilities(),
         "notes":["Normal sign-in uses only user-consentable delegated permissions.","Reading channel messages requires `teams auth login --channel-history` and admin consent for ChannelMessage.Read.All.","Calls require bot/application APIs and are outside this user client."]
     });
-    out.value(&value, || "Graph (default)\n  Work/school delegated sign-in; teams, channels, people search, chats, messages; create one-to-one chats; send as yourself; TUI\n\nDesktop (experimental, macOS/Windows/WSL; browser client on macOS/Linux/WSL2)\n  Endpoint diagnostics. Personal and work/school accounts support chats and chat messages from the running Teams client's local cache, people search, and one-to-one chat creation and plain-text sending for profiles created with `--allow-send`; the TUI uses the same backend. The browser client uses a dedicated profile, with visible sign-in and headless operation.\n\nNot supported\n  Desktop teams, channels, replies and attachments; personal accounts through Graph; calls or screen sharing; private Teams protocols; tenant administration\n\nRun `teams schema` for the machine contract.".into())
+    out.value(&value, || "Graph (default)\n  Work/school delegated sign-in; teams, channels, people search, chats, global chat-message search; create one-to-one chats; send as yourself; TUI\n\nDesktop (experimental, macOS/Windows/WSL; browser client on macOS/Linux/WSL2)\n  Endpoint diagnostics. Personal and work/school accounts support chats and chat messages from the running Teams client's local cache, bounded global chat-message search, people search, and one-to-one chat creation and plain-text sending for profiles created with `--allow-send`; the TUI uses the same backend. The browser client uses a dedicated profile, with visible sign-in and headless operation.\n\nNot supported\n  Desktop teams, channels, replies and attachments; personal accounts through Graph; calls or screen sharing; private Teams protocols; tenant administration\n\nRun `teams schema` for the machine contract.".into())
 }
 
 /// Desktop sends act through the user's own Teams window, so each one is confirmed at the

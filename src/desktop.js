@@ -77,17 +77,135 @@ async (p, select) => {
     const lists = await Promise.all(names.map(n => req(tx.objectStore(n).getAll(IDBKeyRange.bound([id], [id, []])))));
     return lists.flat().flatMap(rc => Object.values((rc && rc.messageMap) || {}));
   };
+  const rank = n => +(n.split('-')[1] || 1);
+  const boundedRecords = (store, limit, range) => new Promise((resolve, reject) => {
+    const rows = [];
+    const q = range ? store.openCursor(range) : store.openCursor();
+    q.onerror = () => reject(q.error);
+    q.onsuccess = () => {
+      const cursor = q.result;
+      if (!cursor) return resolve({ rows, partial: false });
+      if (rows.length >= limit) return resolve({ rows, partial: true });
+      rows.push(cursor.value);
+      cursor.continue();
+    };
+  });
+  const plain = value => {
+    const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+    return String(value || '').slice(0, 16384)
+      .replace(/<(?:br|\/p|\/div|\/li)\b[^>]*>/gi, ' ')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, entity) => {
+        if (entity[0] !== '#') return entities[entity.toLowerCase()] || ' ';
+        const n = Number.parseInt(entity.slice(1).replace(/^x/i, ''), /^#x/i.test(entity) ? 16 : 10);
+        return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
+      }).split(/\s+/).join(' ').trim();
+  };
+  const globalSearch = async (conversationRows, enumerationPartial) => {
+    const conversations = conversationRows.filter(c => c && typeof c.id === 'string')
+      .filter(c => c.type == 'Chat' || c.type == 'Meeting' || c.type == 'StreamOfNotes')
+      .sort((a, b) => time(b.lastMessageTimeUtc) - time(a.lastMessageTimeUtc));
+    const byId = new Map(conversations.map(c => [c.id, c]));
+    const needle = p.searchQuery.toLocaleLowerCase();
+    const rows = [], seen = new Set(), state = { scanned: 0, partial: false };
+    const scanDb = async (db, chat) => {
+      const names = [...db.objectStoreNames].filter(n => /^replychains(-\d+)?$/.test(n))
+        .sort((a, b) => rank(a) - rank(b));
+      if (!names.length) throw Error('layout');
+      if (names.length > 8) {
+        names.length = 8;
+        state.partial = true;
+      }
+      for (const name of names) {
+        const found = await boundedRecords(
+          db.transaction(name).objectStore(name), 1000, IDBKeyRange.bound([chat], [chat, []]));
+        if (found.partial) state.partial = true;
+        for (const rc of found.rows) {
+          const messages = Object.values((rc && rc.messageMap) || {});
+          for (const m of messages) {
+            if (state.scanned >= 20000 || state.partial) {
+              state.partial = true;
+              return;
+            }
+            state.scanned++;
+            if (!m || typeof m.id !== 'string' || system(m.messageType) || m.deletionInfo) continue;
+            const key = chat + '\0' + m.id;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const text = plain(m.content);
+            const at = text.toLocaleLowerCase().indexOf(needle);
+            if (at < 0) continue;
+            const start = Math.max(0, at - 120);
+            const end = Math.min(text.length, at + 380);
+            rows.push({ t: time(m.originalArrivalTime), id: m.id, chat, value: {
+              id: m.id, chatId: chat, createdDateTime: iso(m.originalArrivalTime),
+              sender: typeof m.imDisplayName === 'string' ? m.imDisplayName : null,
+              _senderId: uid(m.creator),
+              snippet: (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''),
+            } });
+          }
+        }
+      }
+    };
+    const current = await open('replies');
+    try {
+      for (const conversation of conversations) {
+        await scanDb(current, conversation.id);
+        if (state.partial) break;
+        for (const name of (cache.older || []).slice(0, 4)) {
+          let db;
+          try {
+            db = await openName(name);
+            await scanDb(db, conversation.id);
+          } catch (_) {
+            // Older caches are optional; current-cache results remain available.
+          } finally {
+            if (db) db.close();
+          }
+          if (state.partial) break;
+        }
+        if (state.partial) break;
+      }
+    } finally { current.close(); }
+    if ((cache.older || []).length > 4) state.partial = true;
+    rows.sort((a, b) => b.t - a.t || (a.chat < b.chat ? -1 : a.chat > b.chat ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const selected = rows.slice(p.offset, p.offset + p.limit);
+    const partial = enumerationPartial || state.partial;
+    const items = selected.map(row => {
+      const c = byId.get(row.chat);
+      const one = /@unq\.gbl\.spaces$/.test(c.id);
+      return { ...row.value, chat: {
+        id: c.id, topic: (c.threadProperties || {}).topic || null,
+        chatType: c.type == 'Meeting' ? 'meeting' : one || c.type == 'StreamOfNotes' ? 'oneOnOne' : 'group',
+        lastUpdatedDateTime: iso(c.lastMessageTimeUtc),
+        members: [...new Set((c.members || []).map(m => uid(m.id)))].filter(Boolean)
+          .map(id => ({ userId: id, displayName: null })),
+      } };
+    });
+    const ids = [...new Set(items.flatMap(item => [...item.chat.members.map(m => m.userId), item._senderId]))].filter(Boolean);
+    const { names, me } = await profiles(ids);
+    for (const item of items) {
+      for (const member of item.chat.members) member.displayName = names.get(member.userId) || null;
+      item.sender = item.sender || names.get(item._senderId) || null;
+      delete item._senderId;
+    }
+    return { me, items, nextOffset: !partial && rows.length > p.offset + items.length ? p.offset + items.length : null,
+      partial: partial ? { reason: 'desktop_scan_limit' } : null };
+  };
 
   const cdb = await open('conversation');
-  let pg;
+  let pg, search;
   try {
     const store = cdb.transaction('conversations').objectStore('conversations');
     if (p.query == 'chats') {
       pg = page((await req(store.getAll()))
         .filter(c => c.type == 'Chat' || c.type == 'Meeting' || c.type == 'StreamOfNotes')
         .map(c => ({ t: time(c.lastMessageTimeUtc), id: c.id, c })));
+    } else if (p.query == 'search') {
+      search = await boundedRecords(store, 500);
     } else if (!await req(store.get(p.chat))) return { error: 'not_found' };
   } finally { cdb.close(); }
+  if (search) return globalSearch(search.rows, search.partial);
   const rdb = await open('replies');
   try {
     if (pg) {

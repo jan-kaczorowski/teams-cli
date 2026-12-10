@@ -323,6 +323,7 @@ pub async fn read_page(
         next_offset: None,
         truncated,
         source: Some("rendered_ui"),
+        partial: None,
         viewer: None,
     })
 }

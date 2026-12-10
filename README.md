@@ -144,12 +144,13 @@ pane at a time, and `NO_COLOR` is respected.
 
 | Key | Action |
 | --- | --- |
-| `↑`/`↓`, `j`/`k` | Move through chats, or scroll the open conversation |
+| `↑`/`↓`, `j`/`k` | Move through chats or search results, or scroll the open conversation |
 | `enter`, `→` / `esc`, `←` | Open a chat / return to the list |
 | `tab` | Switch between the list and the conversation |
 | `pgup`/`pgdn`, `g`/`G` | Page, or jump to the oldest/newest message |
 | `o` | Load older messages in the open chat |
 | `/` | Filter chats by name or last message |
+| `s` | Search all chat messages with live results; `j`/`k` navigate and `enter` opens the containing chat |
 | `c` | Write a message in the open chat (`enter` to send, `ctrl-j` or `alt-enter` for a new line, `esc` to close and keep the draft) |
 | `r` | Refresh now |
 | `?` | Show every key |
@@ -254,6 +255,7 @@ teams chats list --limit 25
 teams people search "Alex" --limit 20
 teams chats create --recipient PERSON_ID --yes  # no message is sent
 teams messages list --chat CHAT_ID
+teams messages search "release" --limit 25
 teams messages recordings --chat CHAT_ID  # recording and transcript links posted in a meeting chat
 teams auth login --channel-history  # once, with administrator approval
 teams messages list --team TEAM_ID --channel CHANNEL_ID
@@ -270,6 +272,8 @@ teams doctor --offline
 ```
 
 Chat, message, team and channel collections expose `--limit` and `--fields`; Graph-native collections use `--cursor`, while joined teams and channels use `--offset` because those endpoints do not accept `$top`. With a terminal they render concise text; when stdout is piped they emit JSON envelopes with continuation metadata and `truncated`.
+
+`messages search` finds literal plain text in chat messages, not people or channel messages. Graph performs the search through Microsoft Search with the existing `Chat.Read` scope and returns at most 25 results per page. Cache-backed desktop profiles search only the selected account's synchronized local Teams cache, with bounded scans; a `partial` result means the scan limit was reached and no continuation is available. On-demand and dedicated rendered-row profiles do not support global search. In the TUI, `s` opens the same search, and selecting a result opens its containing chat rather than jumping to the historical message.
 
 To message someone for the first time, use `people search` to find their verified
 identity in the active profile. Search accepts a name or email prefix of 2–256

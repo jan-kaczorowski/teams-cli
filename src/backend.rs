@@ -90,6 +90,30 @@ impl TeamsBackend {
             Self::Desktop(client) => client.search_people(query, limit).await,
         }
     }
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        limit: u16,
+        offset: usize,
+    ) -> Result<Page, AppError> {
+        crate::graph::validate_message_search(query, limit, offset)?;
+        match self {
+            Self::Graph(client) => client.search_messages(query, limit, offset).await,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::BrowserChats(..) => Err(AppError::Unsupported(
+                "Global message search needs Graph or a cache-backed desktop profile; rendered-row browser profiles expose only visible messages".into(),
+            )),
+            Self::Desktop(client) => client.search_messages(query, limit, offset).await,
+        }
+    }
+    pub async fn chat(&self, chat: &str) -> Result<Value, AppError> {
+        match self {
+            Self::Graph(client) => client.chat(chat).await,
+            _ => Err(AppError::Unsupported(
+                "This backend must supply chat metadata with its search results".into(),
+            )),
+        }
+    }
     pub async fn create_chat(&self, recipient: &str) -> Result<Value, AppError> {
         match self {
             Self::Graph(client) => client.create_chat(recipient).await,

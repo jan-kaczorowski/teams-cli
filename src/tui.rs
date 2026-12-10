@@ -42,6 +42,7 @@ const PAGE: u16 = 50;
 /// How long a selection must rest before its conversation is fetched, so
 /// scrolling through the ledger does not fire a read per row.
 const DWELL: Duration = Duration::from_millis(250);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Below this width the ledger and the conversation take turns.
 const SPLIT_WIDTH: u16 = 80;
@@ -253,6 +254,18 @@ enum Outcome {
         older: bool,
         result: Result<Page, AppError>,
     },
+    Search {
+        generation: u64,
+        query: String,
+        append: bool,
+        result: Result<Page, AppError>,
+    },
+    SearchChat {
+        generation: u64,
+        query: String,
+        chat: String,
+        result: Result<Value, AppError>,
+    },
     Me(Result<Value, AppError>),
     Delivery {
         chat: String,
@@ -332,6 +345,49 @@ enum Focus {
 enum Overlay {
     Help,
     Filter,
+    Search,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchMode {
+    Query,
+    Results,
+}
+
+struct Search {
+    query: String,
+    executed: String,
+    mode: SearchMode,
+    items: Vec<Value>,
+    list: ListState,
+    loading: bool,
+    error: Option<String>,
+    next_offset: Option<usize>,
+    partial: bool,
+    promoting: bool,
+    dirty_since: Option<Instant>,
+}
+
+impl Search {
+    fn new() -> Self {
+        Self {
+            query: String::new(),
+            executed: String::new(),
+            mode: SearchMode::Query,
+            items: Vec::new(),
+            list: ListState::default(),
+            loading: false,
+            error: None,
+            next_offset: None,
+            partial: false,
+            promoting: false,
+            dirty_since: None,
+        }
+    }
+
+    fn selected(&self) -> Option<&Value> {
+        self.list.selected().and_then(|index| self.items.get(index))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -410,7 +466,11 @@ struct App {
     /// Where the last frame drew the ledger rows and the conversation pane, for the mouse.
     ledger_area: Option<Rect>,
     thread_area: Option<Rect>,
+    search_area: Option<Rect>,
     overlay: Option<Overlay>,
+    search: Option<Search>,
+    search_generation: u64,
+    message_highlight: Option<String>,
     notice: Notice,
     frame: usize,
     compose: Option<Compose>,
@@ -446,6 +506,8 @@ impl App {
             if let Some(compose) = self.compose.take() {
                 self.drafts.insert(compose.chat, compose.text);
             }
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search = None;
             self.overlay = None;
             self.debugging_restart = None;
             self.flag_cleanup = None;
@@ -490,7 +552,11 @@ impl App {
             thread_overflow: 0,
             ledger_area: None,
             thread_area: None,
+            search_area: None,
             overlay: None,
+            search: None,
+            search_generation: 0,
+            message_highlight: None,
             notice: Notice::new(Tone::Quiet, "Reading your chats…"),
             frame: 0,
             compose: None,
@@ -822,7 +888,7 @@ impl App {
                             if !matches!(self.chats_load, Load::Ready) {
                                 self.notice = Notice::new(
                                     Tone::Quiet,
-                                    "Enter opens a chat  ·  / filters  ·  ? shows every key",
+                                    "Enter opens a chat  ·  / filters  ·  s searches  ·  ? shows every key",
                                 );
                             } else if std::mem::take(&mut self.refreshing) {
                                 self.notice = Notice::new(Tone::Success, "Up to date.");
@@ -848,6 +914,61 @@ impl App {
                         self.notice = Notice::new(Tone::Error, "Could not read your chats.");
                         self.chats_load = Load::failed(&error);
                     }
+                }
+            }
+            Outcome::Search {
+                generation,
+                query,
+                append,
+                result,
+            } => {
+                if generation != self.search_generation
+                    || self.search.as_ref().is_none_or(|search| {
+                        search.executed != query || self.overlay != Some(Overlay::Search)
+                    })
+                {
+                    return;
+                }
+                if let Some(search) = &mut self.search {
+                    search.loading = false;
+                }
+                match result {
+                    Ok(page) => {
+                        if let Some(search) = &mut self.search {
+                            if append {
+                                search.items.extend(page.items);
+                            } else {
+                                search.items = page.items;
+                            }
+                            search.next_offset = page.next_offset;
+                            search.partial = page.partial.is_some();
+                            search.mode = SearchMode::Results;
+                            search.list.select((!search.items.is_empty()).then_some(0));
+                        }
+                    }
+                    Err(error) => self.search_error(error.to_string()),
+                }
+            }
+            Outcome::SearchChat {
+                generation,
+                query,
+                chat,
+                result,
+            } => {
+                if generation != self.search_generation
+                    || self.search.as_ref().is_none_or(|search| {
+                        self.overlay != Some(Overlay::Search)
+                            || !search.promoting
+                            || search.executed != query
+                            || search.selected().and_then(|hit| hit["chatId"].as_str())
+                                != Some(chat.as_str())
+                    })
+                {
+                    return;
+                }
+                match result {
+                    Ok(metadata) => self.promote_search_result(chat, Some(metadata)),
+                    Err(error) => self.search_error(error.to_string()),
                 }
             }
             Outcome::Messages {
@@ -1068,6 +1189,7 @@ impl App {
             self.list.select(Some(index));
             self.selected_at = Some(Instant::now());
             self.scroll = 0;
+            self.message_highlight = None;
         }
         if index + 3 >= self.visible.len() && self.filter.is_empty() {
             self.load_chats(true);
@@ -1120,6 +1242,16 @@ impl App {
                 "Sign-in is needed. Reply drafts are kept while you reconnect.",
             );
             return;
+        }
+        let search_due = self.search.as_ref().is_some_and(|search| {
+            search
+                .dirty_since
+                .is_some_and(|at| at.elapsed() >= SEARCH_DEBOUNCE)
+                && !search.loading
+                && !search.promoting
+        });
+        if search_due {
+            self.start_search(false);
         }
         if self.on_demand() {
             return;
@@ -1344,6 +1476,14 @@ impl App {
             {
                 compose.insert(c);
             }
+        } else if self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.mode == SearchMode::Query && !search.promoting)
+        {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                self.push_search(c);
+            }
         }
     }
 
@@ -1461,6 +1601,285 @@ impl App {
         });
     }
 
+    fn open_search(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search = Some(Search::new());
+        self.overlay = Some(Overlay::Search);
+        self.search_area = None;
+    }
+
+    fn close_search(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search = None;
+        self.search_area = None;
+        self.overlay = None;
+    }
+
+    fn search_error(&mut self, error: impl Into<String>) {
+        if let Some(search) = &mut self.search {
+            search.loading = false;
+            search.promoting = false;
+            search.error = Some(error.into());
+        }
+    }
+
+    fn mark_search_dirty(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if let Some(search) = &mut self.search {
+            search.loading = false;
+            search.mode = SearchMode::Query;
+            search.dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn push_search(&mut self, c: char) {
+        if self.search.as_ref().is_some_and(|search| search.promoting) {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.query.push(c);
+        }
+        self.mark_search_dirty();
+    }
+
+    fn pop_search(&mut self) {
+        if self.search.as_ref().is_some_and(|search| search.promoting) {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.query.pop();
+        }
+        self.mark_search_dirty();
+    }
+
+    fn start_search(&mut self, append: bool) {
+        let Some(current) = &self.search else {
+            return;
+        };
+        if current.loading || current.promoting || append && current.next_offset.is_none() {
+            return;
+        }
+        let query = current.executed.clone();
+        let query = if append {
+            query
+        } else {
+            current.query.trim().to_string()
+        };
+        let offset = if append {
+            current.next_offset.unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(search) = &mut self.search {
+            search.dirty_since = None;
+        }
+        if let Err(error) = crate::graph::validate_message_search(
+            &query,
+            crate::graph::MESSAGE_SEARCH_LIMIT,
+            offset,
+        ) {
+            self.search_error(error.to_string());
+            return;
+        }
+        let generation = if append {
+            self.search_generation
+        } else {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_generation
+        };
+        if let Some(search) = &mut self.search {
+            search.loading = true;
+            search.error = None;
+            search.executed = query.clone();
+            if !append {
+                search.items.clear();
+                search.list.select(None);
+                search.next_offset = None;
+                search.partial = false;
+            }
+        }
+        match self.backend() {
+            Some(backend) => {
+                let sender = self.outcomes.0.clone();
+                tokio::spawn(async move {
+                    let result = backend
+                        .search_messages(&query, crate::graph::MESSAGE_SEARCH_LIMIT, offset)
+                        .await;
+                    let _ = sender.send(Outcome::Search {
+                        generation,
+                        query,
+                        append,
+                        result,
+                    });
+                });
+            }
+            None => {
+                let result = demo_search(
+                    &query,
+                    offset,
+                    crate::graph::MESSAGE_SEARCH_LIMIT,
+                    &self.now,
+                );
+                self.apply(Outcome::Search {
+                    generation,
+                    query,
+                    append,
+                    result,
+                });
+            }
+        }
+    }
+
+    fn select_search(&mut self, index: usize) {
+        let mut more = false;
+        if let Some(search) = &mut self.search
+            && !search.items.is_empty()
+        {
+            let index = index.min(search.items.len() - 1);
+            search.list.select(Some(index));
+            search.mode = SearchMode::Results;
+            more = index + 3 >= search.items.len() && search.next_offset.is_some();
+        }
+        if more {
+            self.start_search(true);
+        }
+    }
+
+    fn open_search_result(&mut self) {
+        if self.search.as_ref().is_some_and(|search| search.promoting) {
+            return;
+        }
+        let Some((item, query)) = self.search.as_ref().and_then(|search| {
+            search
+                .selected()
+                .cloned()
+                .zip(Some(search.executed.clone()))
+        }) else {
+            return;
+        };
+        let Some(chat) = item["chatId"].as_str().map(String::from) else {
+            self.search_error("This search result has no chat to open.");
+            return;
+        };
+        if crate::desktop::check_chat(&chat).is_err() {
+            self.search_error("This search result has an invalid chat ID.");
+            return;
+        }
+        if self.rows.iter().any(|row| row.id == chat) {
+            self.promote_search_result(chat, None);
+            return;
+        }
+        if item["chat"].is_object() {
+            self.promote_search_result(chat, Some(item["chat"].clone()));
+            return;
+        }
+        let Some(backend) = self.backend() else {
+            self.search_error("This result has no chat metadata.");
+            return;
+        };
+        if !matches!(backend.as_ref(), TeamsBackend::Graph(_)) {
+            self.search_error("Teams did not provide enough metadata to open this cached chat.");
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.promoting = true;
+            search.error = None;
+        }
+        let generation = self.search_generation;
+        let sender = self.outcomes.0.clone();
+        tokio::spawn(async move {
+            let result = backend.chat(&chat).await;
+            let _ = sender.send(Outcome::SearchChat {
+                generation,
+                query,
+                chat,
+                result,
+            });
+        });
+    }
+
+    fn promote_search_result(&mut self, chat: String, metadata: Option<Value>) {
+        if crate::desktop::check_chat(&chat).is_err()
+            || metadata
+                .as_ref()
+                .is_some_and(|value| value["id"].as_str() != Some(chat.as_str()))
+        {
+            self.search_error("Teams returned invalid metadata for this chat.");
+            return;
+        }
+        if let Some(metadata) = metadata
+            && !self
+                .chats
+                .iter()
+                .any(|value| value["id"].as_str() == Some(chat.as_str()))
+        {
+            self.chats.push(metadata);
+        }
+        self.filter.clear();
+        self.rebuild(Some(&chat));
+        if self.selected_row().map(|row| row.id.as_str()) != Some(chat.as_str()) {
+            self.search_error("The chat could not be added to the conversation list.");
+            return;
+        }
+        self.message_highlight = self
+            .search
+            .as_ref()
+            .map(|search| search.executed.clone())
+            .filter(|query| !query.is_empty());
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search = None;
+        self.search_area = None;
+        self.overlay = None;
+        self.focus = Focus::Thread;
+        self.open_selected();
+    }
+
+    fn search_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc {
+            self.close_search();
+            return;
+        }
+        let Some(search) = &self.search else {
+            return;
+        };
+        if search.promoting {
+            return;
+        }
+        match search.mode {
+            SearchMode::Query => match key.code {
+                KeyCode::Enter => self.start_search(false),
+                KeyCode::Backspace => self.pop_search(),
+                KeyCode::Tab | KeyCode::Down if !search.items.is_empty() => {
+                    self.select_search(search.list.selected().unwrap_or(0));
+                }
+                KeyCode::Char(c) if !control => self.push_search(c),
+                _ => {}
+            },
+            SearchMode::Results => match key.code {
+                KeyCode::Enter if search.items.is_empty() && search.error.is_some() => {
+                    self.start_search(false);
+                }
+                KeyCode::Enter if search.loading && search.items.is_empty() => {}
+                KeyCode::Enter => self.open_search_result(),
+                KeyCode::Tab => {
+                    if let Some(search) = &mut self.search {
+                        search.mode = SearchMode::Query;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.select_search(search.list.selected().map_or(0, |i| i + 1));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.select_search(search.list.selected().unwrap_or(0).saturating_sub(1));
+                }
+                KeyCode::Backspace => self.pop_search(),
+                KeyCode::Char(c) if !control => self.push_search(c),
+                _ => {}
+            },
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
@@ -1523,6 +1942,10 @@ impl App {
                 }
                 return Action::None;
             }
+            Some(Overlay::Search) => {
+                self.search_key(key);
+                return Action::None;
+            }
             Some(Overlay::Filter) => {
                 match key.code {
                     KeyCode::Esc => {
@@ -1556,6 +1979,7 @@ impl App {
                 self.focus = Focus::Chats;
                 self.overlay = Some(Overlay::Filter);
             }
+            KeyCode::Char('s') => self.open_search(),
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('c') => self.open_compose(),
             KeyCode::Enter | KeyCode::Char('a') if self.sign_in_needed() => {
@@ -1640,6 +2064,48 @@ impl App {
             }
             return;
         }
+        if self.overlay == Some(Overlay::Search) {
+            let Some(area) = self.search_area else {
+                return;
+            };
+            let in_results = over(Some(area));
+            match mouse.kind {
+                MouseEventKind::ScrollUp if in_results => {
+                    let selected = self
+                        .search
+                        .as_ref()
+                        .and_then(|search| search.list.selected())
+                        .unwrap_or(0);
+                    self.select_search(selected.saturating_sub(1));
+                }
+                MouseEventKind::ScrollDown if in_results => {
+                    let selected = self
+                        .search
+                        .as_ref()
+                        .and_then(|search| search.list.selected())
+                        .map_or(0, |index| index + 1);
+                    self.select_search(selected);
+                }
+                MouseEventKind::Down(MouseButton::Left) if in_results => {
+                    let row = usize::from((mouse.row - area.y) / CHAT_ROW_HEIGHT);
+                    let index = self
+                        .search
+                        .as_ref()
+                        .map(|search| search.list.offset() + row)
+                        .unwrap_or(usize::MAX);
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| index < search.items.len())
+                    {
+                        self.select_search(index);
+                        self.open_search_result();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let in_thread = over(self.thread_area);
         let in_ledger = over(self.ledger_area);
         match mouse.kind {
@@ -1685,6 +2151,7 @@ impl App {
         let theme = self.theme;
         self.ledger_area = None;
         self.thread_area = None;
+        self.search_area = None;
         frame.render_widget(Block::default().style(theme.canvas()), area);
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             let message = Paragraph::new(vec![
@@ -1706,7 +2173,9 @@ impl App {
         ])
         .areas(area);
         self.draw_header(frame, header);
-        if let Some(restart) = self.debugging_restart {
+        if self.overlay == Some(Overlay::Search) {
+            self.draw_search(frame, body);
+        } else if let Some(restart) = self.debugging_restart {
             let (title, copy) = match restart {
                 DebuggingRestart::Offered => (
                     "CONNECT TEAMS",
@@ -1871,6 +2340,180 @@ impl App {
                 .border_style(theme.rule()),
         );
         frame.render_widget(header, area);
+    }
+
+    fn draw_search(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let theme = self.theme;
+        let Some(search) = &self.search else {
+            return;
+        };
+        let source = match self.backend().as_deref() {
+            Some(TeamsBackend::Desktop(_)) => {
+                "synchronized Teams cache on this computer; uncached history may be omitted"
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Some(TeamsBackend::BrowserChats(..)) => "rendered browser messages",
+            Some(TeamsBackend::Graph(_)) => "Microsoft Graph",
+            None => "sample data",
+        };
+        let [heading, body] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
+        let mut title = vec![
+            Span::styled(" SEARCH CHAT MESSAGES ", theme.column_header()),
+            Span::styled(format!("{} matches", search.items.len()), theme.muted()),
+        ];
+        if search.partial {
+            title.push(Span::styled("  ·  partial cache scan", theme.error()));
+        }
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(title),
+                Line::styled(format!(" {source}"), theme.muted()),
+            ])
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(theme.active_rule()),
+            ),
+            heading,
+        );
+        if search.promoting {
+            state_panel(
+                frame,
+                body,
+                theme,
+                "OPENING CHAT",
+                vec![Line::styled(
+                    "Reading the selected conversation…",
+                    theme.muted(),
+                )],
+                theme.active_rule(),
+            );
+            return;
+        }
+        if search.loading && search.items.is_empty() {
+            state_panel(
+                frame,
+                body,
+                theme,
+                "SEARCHING",
+                vec![Line::styled(
+                    format!("{}  Finding “{}”", self.spinner(), search.executed),
+                    theme.muted(),
+                )],
+                theme.active_rule(),
+            );
+            return;
+        }
+        if let Some(error) = &search.error
+            && search.items.is_empty()
+        {
+            state_panel(
+                frame,
+                body,
+                theme,
+                "SEARCH FAILED",
+                vec![
+                    Line::styled(error.clone(), theme.error()),
+                    Line::styled(
+                        "r retries · tab edits the query · esc closes",
+                        theme.muted(),
+                    ),
+                ],
+                theme.active_rule(),
+            );
+            return;
+        }
+        if search.items.is_empty() {
+            let (title, copy) = if search.executed.is_empty() {
+                (
+                    "SEARCH ALL CHATS",
+                    "Type a message search below, then press enter.",
+                )
+            } else {
+                (
+                    "NO MATCHES",
+                    "Try different text. Only chat messages are searched.",
+                )
+            };
+            state_panel(
+                frame,
+                body,
+                theme,
+                title,
+                vec![Line::styled(copy, theme.muted())],
+                theme.active_rule(),
+            );
+            return;
+        }
+        let width = usize::from(body.width);
+        let selected = search.list.selected();
+        let view = self.view();
+        let mut items: Vec<ListItem> = search
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, hit)| {
+                let chat_id = hit["chatId"].as_str().unwrap_or_default();
+                let title = if hit["chat"].is_object() {
+                    ChatRow::new(&hit["chat"], &view, self.viewer.as_deref()).title
+                } else {
+                    self.rows
+                        .iter()
+                        .find(|row| row.id == chat_id)
+                        .map(|row| row.title.clone())
+                        .unwrap_or_else(|| "Teams chat".into())
+                };
+                let sender = hit["sender"].as_str().unwrap_or("Unknown sender");
+                let time = hit["createdDateTime"]
+                    .as_str()
+                    .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+                    .map(|at| {
+                        at.to_zoned(self.now.time_zone().clone())
+                            .strftime("%a %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let snippet = render::truncate(
+                    hit["snippet"].as_str().unwrap_or("(no snippet)"),
+                    width.saturating_sub(2),
+                );
+                let mut snippet_line = vec![Span::styled("  ", theme.body())];
+                snippet_line.extend(search_spans(&snippet, &search.executed, theme));
+                let marker = if selected == Some(index) { "▌" } else { " " };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(marker, theme.active_rule()),
+                        Span::styled(
+                            render::truncate(
+                                &format!("{title} · {sender}"),
+                                width.saturating_sub(time.width() + 3),
+                            ),
+                            theme.title(),
+                        ),
+                        Span::styled(format!(" {time}"), theme.muted()),
+                    ]),
+                    Line::from(snippet_line),
+                    Line::raw(""),
+                ])
+            })
+            .collect();
+        if search.next_offset.is_some() {
+            items.push(ListItem::new(Line::styled(
+                if search.loading {
+                    format!("  {} reading more results", self.spinner())
+                } else {
+                    "  more results load as you reach the end".into()
+                },
+                theme.muted(),
+            )));
+        }
+        frame.render_stateful_widget(
+            List::new(items),
+            body,
+            &mut self.search.as_mut().expect("search remains open").list,
+        );
+        self.search_area = Some(body);
     }
 
     fn draw_ledger(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, split: bool) {
@@ -2120,7 +2763,12 @@ impl App {
             lines.push(Line::raw(""));
             lines.push(Line::styled("No messages in this chat yet.", theme.muted()).centered());
         }
-        lines.extend(conversation_lines(&entries, usize::from(body.width), theme));
+        lines.extend(conversation_lines(
+            &entries,
+            usize::from(body.width),
+            theme,
+            self.message_highlight.as_deref(),
+        ));
         let height = usize::from(body.height);
         let overflow = lines.len().saturating_sub(height);
         self.thread_overflow = overflow;
@@ -2142,7 +2790,43 @@ impl App {
         frame.render_widget(block, area);
         let [status, keys] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-        if self.overlay == Some(Overlay::Filter) {
+        if self.overlay == Some(Overlay::Search)
+            && let Some(search) = &self.search
+        {
+            if search.mode == SearchMode::Query {
+                let prompt = Line::from(vec![
+                    Span::styled("› search ", theme.key()),
+                    Span::styled(search.query.clone(), theme.body()),
+                ]);
+                frame.render_widget(Paragraph::new(prompt), status);
+                let x = status.x + 9 + search.query.width() as u16;
+                frame.set_cursor_position((x.min(status.right().saturating_sub(1)), status.y));
+            } else {
+                let text = if let Some(error) = &search.error {
+                    error.clone()
+                } else if search.promoting {
+                    "Opening the selected chat…".into()
+                } else if search.loading {
+                    format!("Searching for “{}”…", search.executed)
+                } else if search.partial {
+                    "Partial cache search; no further page is available after an incomplete scan."
+                        .into()
+                } else {
+                    format!("{} results for “{}”", search.items.len(), search.executed)
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        render::truncate(&text, usize::from(status.width)),
+                        if search.error.is_some() {
+                            theme.error()
+                        } else {
+                            theme.muted()
+                        },
+                    )),
+                    status,
+                );
+            }
+        } else if self.overlay == Some(Overlay::Filter) {
             let prompt = Line::from(vec![
                 Span::styled("› filter ", theme.key()),
                 Span::styled(self.filter.clone(), theme.body()),
@@ -2214,6 +2898,21 @@ impl App {
                 ],
                 Stage::ConfirmResend => vec![("y", "send second copy", 0), ("esc", "cancel", 0)],
             }
+        } else if self.overlay == Some(Overlay::Search) {
+            match self.search.as_ref().map(|search| search.mode) {
+                Some(SearchMode::Query) => vec![
+                    ("enter", "search now", 0),
+                    ("tab", "results", 2),
+                    ("esc", "close", 0),
+                ],
+                Some(SearchMode::Results) => vec![
+                    ("enter", "open chat", 0),
+                    ("j/k", "move", 1),
+                    ("type", "edit query", 1),
+                    ("esc", "close", 0),
+                ],
+                None => vec![("esc", "close", 0)],
+            }
         } else if self.overlay == Some(Overlay::Filter) {
             vec![("enter", "keep", 0), ("esc", "clear", 0), ("↑↓", "move", 1)]
         } else if self.sign_in_needed() {
@@ -2227,6 +2926,7 @@ impl App {
                 ("↑↓", "scroll", 1),
                 ("pgup/pgdn", "page", 2),
                 ("o", "older", 1),
+                ("s", "search", 1),
                 ("esc", "chats", 0),
                 ("r", "refresh", 2),
                 ("?", "help", 1),
@@ -2237,6 +2937,7 @@ impl App {
                 ("↑↓", "move", 1),
                 ("enter", "read", 0),
                 ("/", "filter", 1),
+                ("s", "search", 1),
                 ("tab", "switch pane", 3),
                 ("r", "refresh", 2),
                 ("?", "help", 1),
@@ -2282,7 +2983,7 @@ impl App {
         let rows = [
             (
                 "↑ / k, ↓ / j",
-                "Move through chats, or scroll a conversation",
+                "Move through chats or search results, or scroll a conversation",
             ),
             ("enter / → / l", "Read the selected chat"),
             ("esc / ← / h", "Back to the chat list"),
@@ -2300,6 +3001,10 @@ impl App {
                 "Select text to copy, while the mouse is in use here",
             ),
             ("/", "Filter chats by name or last message"),
+            (
+                "s",
+                "Search chat messages live; j/k navigate; Enter opens a chat",
+            ),
             ("c", "Write a message in the open chat"),
             ("r", "Refresh now; chats also refresh on their own"),
             ("enter / a", "Sign in when the session needs attention"),
@@ -2343,6 +3048,64 @@ impl App {
             area,
         );
     }
+}
+
+fn search_spans(text: &str, query: &str, theme: Theme) -> Vec<Span<'static>> {
+    styled_search_spans(text, query, theme.body(), theme.search_match())
+}
+
+fn styled_search_spans(
+    text: &str,
+    query: &str,
+    normal: Style,
+    highlight: Style,
+) -> Vec<Span<'static>> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return vec![Span::styled(text.to_string(), normal)];
+    }
+    let mut folded = String::new();
+    let mut positions = Vec::new();
+    for (start, c) in text.char_indices() {
+        let lowered = c.to_lowercase().to_string();
+        positions.extend(std::iter::repeat_n(
+            (start, start + c.len_utf8()),
+            lowered.len(),
+        ));
+        folded.push_str(&lowered);
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for (start, _) in folded.match_indices(&query) {
+        let end = start + query.len();
+        let Some(&(original_start, _)) = positions.get(start) else {
+            continue;
+        };
+        let Some(&(_, original_end)) = positions.get(end - 1) else {
+            continue;
+        };
+        if original_start < cursor {
+            continue;
+        }
+        if cursor < original_start {
+            spans.push(Span::styled(
+                text[cursor..original_start].to_string(),
+                normal,
+            ));
+        }
+        spans.push(Span::styled(
+            text[original_start..original_end].to_string(),
+            highlight,
+        ));
+        cursor = original_end;
+    }
+    if cursor < text.len() {
+        spans.push(Span::styled(text[cursor..].to_string(), normal));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(text.to_string(), normal));
+    }
+    spans
 }
 
 fn chat_item(
@@ -2486,7 +3249,12 @@ fn merge_newest(
 
 /// Lays a conversation out for a pane: centred day rules, coloured senders,
 /// indented and wrapped bodies, quotes dimmed.
-fn conversation_lines(entries: &[Entry], width: usize, theme: Theme) -> Vec<Line<'static>> {
+fn conversation_lines(
+    entries: &[Entry],
+    width: usize,
+    theme: Theme,
+    highlight: Option<&str>,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     let mut after_day = false;
     for entry in entries {
@@ -2532,7 +3300,16 @@ fn conversation_lines(entries: &[Entry], width: usize, theme: Theme) -> Vec<Line
                 lines.extend(
                     render::wrap(text, width.saturating_sub(2))
                         .into_iter()
-                        .map(|line| Line::from(vec![Span::raw("  "), Span::styled(line, style)])),
+                        .map(|line| {
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(styled_search_spans(
+                                &line,
+                                highlight.unwrap_or_default(),
+                                style,
+                                theme.search_match(),
+                            ));
+                            Line::from(spans)
+                        }),
                 );
             }
         }
@@ -2730,6 +3507,17 @@ impl Theme {
     fn error(self) -> Style {
         self.fg(Color::Rgb(255, 126, 119))
             .add_modifier(Modifier::BOLD)
+    }
+
+    fn search_match(self) -> Style {
+        let style = if self.color {
+            Style::default()
+                .fg(Color::Rgb(15, 16, 28))
+                .bg(Color::Rgb(246, 183, 82))
+        } else {
+            Style::default()
+        };
+        style.add_modifier(Modifier::BOLD)
     }
 
     /// The same person always gets the same colour; you get the accent.
@@ -2954,6 +3742,54 @@ fn demo_messages(chat: &str, now: &Zoned) -> Page {
     )
 }
 
+fn demo_search(query: &str, offset: usize, limit: u16, now: &Zoned) -> Result<Page, AppError> {
+    crate::graph::validate_message_search(query, limit, offset)?;
+    let needle = query.trim().to_lowercase();
+    let chats = demo_chats(now).items;
+    let mut items = Vec::new();
+    for chat in &chats {
+        let chat_id = chat["id"].as_str().unwrap_or_default();
+        for (index, line) in demo_script(chat_id).iter().enumerate() {
+            let message = demo_message(chat_id, index, now, *line);
+            let text =
+                render::html_to_text(message["body"]["content"].as_str().unwrap_or_default());
+            if !text.to_lowercase().contains(&needle) {
+                continue;
+            }
+            items.push(json!({
+                "id": message["id"],
+                "chatId": chat_id,
+                "createdDateTime": message["createdDateTime"],
+                "sender": message["from"]["user"]["displayName"],
+                "snippet": text.chars().take(500).collect::<String>(),
+                "chat": chat,
+            }));
+        }
+    }
+    items.sort_by(|a, b| {
+        b["createdDateTime"]
+            .as_str()
+            .cmp(&a["createdDateTime"].as_str())
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    let next_offset =
+        (items.len() > offset + usize::from(limit)).then_some(offset + usize::from(limit));
+    items = items
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(limit))
+        .collect();
+    Ok(Page {
+        items,
+        next_cursor: None,
+        next_offset,
+        truncated: next_offset.is_some(),
+        source: None,
+        partial: None,
+        viewer: Some("me".into()),
+    })
+}
+
 fn demo_page(items: Vec<Value>) -> Page {
     Page {
         items,
@@ -2961,6 +3797,7 @@ fn demo_page(items: Vec<Value>) -> Page {
         next_offset: None,
         truncated: false,
         source: None,
+        partial: None,
         viewer: Some("me".into()),
     }
 }
@@ -3283,6 +4120,175 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.visible.len(), DEMO_CHATS.len());
         assert_eq!(app.selected_row().unwrap().title, "Platform on-call");
+    }
+
+    #[test]
+    fn search_results_highlight_every_case_insensitive_match_without_changing_unicode() {
+        let spans = search_spans("Janina, janina; İJanina", "janina", Theme { color: true });
+        let marked: Vec<&str> = spans
+            .iter()
+            .filter(|span| span.style.bg == Some(Color::Rgb(246, 183, 82)))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(marked, ["Janina", "janina", "Janina"]);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "Janina, janina; İJanina"
+        );
+
+        let plain = search_spans("Janina", "janina", Theme { color: false });
+        assert_eq!(plain[0].style.bg, None);
+        assert!(plain[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn opened_conversations_highlight_the_search_phrase_in_message_text() {
+        let theme = Theme { color: true };
+        let lines = conversation_lines(
+            &[Entry::Text("Janina replied; janina agreed".into())],
+            80,
+            theme,
+            Some("Janina"),
+        );
+        let marked: Vec<&str> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style.bg == Some(Color::Rgb(246, 183, 82)))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(marked, ["Janina", "janina"]);
+
+        let lines = conversation_lines(
+            &[Entry::Text("> Janina quoted this".into())],
+            80,
+            theme,
+            Some("Janina"),
+        );
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| { span.content == "> " && span.style == theme.quote() })
+        );
+    }
+
+    #[test]
+    fn search_refreshes_live_and_jk_navigate_without_reopening() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "the");
+        assert!(app.search.as_ref().unwrap().items.is_empty());
+        app.search.as_mut().unwrap().dirty_since = Some(Instant::now() - SEARCH_DEBOUNCE);
+        app.tick();
+        assert_eq!(app.search.as_ref().unwrap().executed, "the");
+        assert!(app.search.as_ref().unwrap().items.len() > 1);
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(1));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.search.as_ref().unwrap().query, "th");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        app.search.as_mut().unwrap().dirty_since = Some(Instant::now() - SEARCH_DEBOUNCE);
+        app.tick();
+        assert!(app.overlay == Some(Overlay::Search));
+        assert_eq!(app.search.as_ref().unwrap().executed, "th");
+        assert!(!app.search.as_ref().unwrap().items.is_empty());
+
+        press(&mut app, KeyCode::Char('e'));
+        app.search.as_mut().unwrap().dirty_since = Some(Instant::now() - SEARCH_DEBOUNCE);
+        app.tick();
+        assert_eq!(app.search.as_ref().unwrap().executed, "the");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
+    }
+
+    #[test]
+    fn global_search_opens_an_unloaded_chat_and_clears_the_ledger_filter() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "Launch");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.visible.len(), 1);
+        app.chats
+            .retain(|chat| chat["id"] != "19:sam@unq.gbl.spaces");
+        app.rebuild(None);
+
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "offsite");
+        press(&mut app, KeyCode::Enter);
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.items[0]["chatId"], "19:sam@unq.gbl.spaces");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Here are the slides"));
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search.is_none() && app.overlay.is_none());
+        assert!(app.filter.is_empty());
+        assert_eq!(app.message_highlight.as_deref(), Some("offsite"));
+        assert_eq!(app.selected_row().unwrap().id, "19:sam@unq.gbl.spaces");
+        assert!(app.threads.contains_key("19:sam@unq.gbl.spaces"));
+    }
+
+    #[test]
+    fn stale_search_and_chat_promotion_outcomes_are_ignored() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "offsite");
+        press(&mut app, KeyCode::Enter);
+        let generation = app.search_generation;
+        app.close_search();
+        app.open_search();
+        app.apply(Outcome::Search {
+            generation,
+            query: "offsite".into(),
+            append: false,
+            result: demo_search("offsite", 0, crate::graph::MESSAGE_SEARCH_LIMIT, &app.now),
+        });
+        assert!(app.search.as_ref().unwrap().items.is_empty());
+
+        let chat = "19:sam@unq.gbl.spaces";
+        app.chats.retain(|value| value["id"] != chat);
+        app.rebuild(None);
+        app.search.as_mut().unwrap().executed = "offsite".into();
+        app.apply(Outcome::SearchChat {
+            generation,
+            query: "offsite".into(),
+            chat: chat.into(),
+            result: Ok(json!({"id":chat,"chatType":"oneOnOne","members":[]})),
+        });
+        assert!(!app.chats.iter().any(|value| value["id"] == chat));
+    }
+
+    #[test]
+    fn search_blocks_underlying_mouse_actions_and_shows_the_global_shortcut() {
+        let mut app = demo_app();
+        assert!(snapshot(100, 24).unwrap().contains("s search"));
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "offsite");
+        press(&mut app, KeyCode::Enter);
+        let selected = app.selected_row().unwrap().id.clone();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert_eq!(app.selected_row().unwrap().id, selected);
+        assert_eq!(app.search.as_ref().unwrap().items.len(), 1);
+        let area = app.search_area.unwrap();
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 2,
+            area.y + 1,
+        );
+        assert!(app.search.is_none());
+        assert_eq!(app.selected_row().unwrap().id, "19:sam@unq.gbl.spaces");
     }
 
     #[test]

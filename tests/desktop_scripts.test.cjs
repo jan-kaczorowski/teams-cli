@@ -64,8 +64,8 @@ function fixture({ ambiguous = false, foreignOnly = false, older = [], stores = 
           objectStoreNames: database.includes(':replychain-manager:') ? ['replychains', ...Object.keys(named)] : [],
           transaction: () => ({ objectStore: store => ({
             get: id => request(records(store).find(record => (record.mri || record.id) === id)),
-            getAll: range => request(records(store).filter(record => !range || record.chat === range.chat)),
-            openCursor: () => cursor(records(store)),
+            getAll: range => request(records(store).filter(record => !range || (record.chat || record._chat) === range.chat)),
+            openCursor: range => cursor(records(store).filter(record => !range || (record.chat || record._chat) === range.chat)),
           }) }) });
       },
     },
@@ -287,6 +287,67 @@ test('a missing account database never falls back to another account', async () 
   const f = fixture({ foreignOnly: true });
   await assert.rejects(f.read(), /layout/);
   assert.ok(f.opened.every(database => database.endsWith(':account-a')));
+});
+
+test('global cache search uses plain text, composite IDs, metadata and stable offsets', async () => {
+  const other = '19:other@thread.v2';
+  const f = fixture();
+  f.databases.set(name('conversation-manager', 'account-a'), [
+    conversation,
+    { ...conversation, id: other },
+  ]);
+  f.databases.set(name('replychain-manager', 'account-a'), [
+    { chat, messageMap: { a: { ...message, content: '<p>Use &amp; literally</p>' } } },
+    { chat: other, messageMap: { a: { ...message, content: 'Use the other chat' } } },
+    { chat: '19:orphan@thread.v2', messageMap: { x: { ...message, content: 'Use orphan' } } },
+  ]);
+  const first = await f.read({ query: 'search', searchQuery: 'use', limit: 1, offset: 0 });
+  assert.equal(first.items.length, 1);
+  assert.equal(first.items[0].chatId, chat);
+  assert.equal(first.items[0].snippet, 'Use & literally');
+  assert.equal(first.items[0].chat.id, chat);
+  assert.equal(first.nextOffset, 1);
+  const second = await f.read({ query: 'search', searchQuery: 'use', limit: 1, offset: first.nextOffset });
+  assert.equal(second.items.length, 1);
+  assert.equal(second.items[0].chatId, other);
+  assert.equal(second.nextOffset, null);
+  const literal = await f.read({ query: 'search', searchQuery: 'use &', limit: 25, offset: 0 });
+  assert.deepEqual(Array.from(literal.items, item => item.chatId), [chat]);
+  const all = await f.read({ query: 'search', searchQuery: 'use', limit: 25, offset: 0 });
+  assert.deepEqual(Array.from(all.items, item => item.chatId).sort(), [chat, other]);
+  assert.equal(new Set(all.items.map(item => item.id)).size, 1); // Same message ID in two chats remains two hits.
+  assert.ok(f.opened.every(database => database.endsWith(':account-a')));
+});
+
+test('global search uses cache keys without requiring a record chat property', async () => {
+  const f = fixture();
+  f.databases.set(name('replychain-manager', 'account-a'), [
+    { _chat: chat, messageMap: { a: message } },
+  ]);
+  const result = await f.read({ query: 'search', searchQuery: 'Use', limit: 25, offset: 0 });
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].chatId, chat);
+});
+
+test('global search prefers current messages over older locale copies', async () => {
+  const f = fixture({ older: [
+    ['nl-nl', [{ chat, messageMap: {
+      stale: { ...message, content: 'Use stale locale' },
+      earlier: { ...message, id: '1690000000000', originalArrivalTime: 1690000000000, content: 'Use earlier history' },
+    } }]],
+  ] });
+  const result = await f.read({ query: 'search', searchQuery: 'use', limit: 25, offset: 0 });
+  assert.deepEqual(Array.from(result.items, item => item.snippet), ['Use & literally', 'Use earlier history']);
+});
+
+test('partial global scans never advertise a continuation', async () => {
+  const f = fixture();
+  f.databases.set(name('conversation-manager', 'account-a'), Array.from({ length: 501 }, (_, i) => ({
+    ...conversation, id: i === 0 ? chat : `19:${i}@thread.v2`, lastMessageTimeUtc: 1700000000000 + i,
+  })));
+  const result = await f.read({ query: 'search', searchQuery: 'Use', limit: 25, offset: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.partial)), { reason: 'desktop_scan_limit' });
+  assert.equal(result.nextOffset, null);
 });
 
 function selectWith(names, storage = {}) {

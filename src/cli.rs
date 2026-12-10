@@ -249,6 +249,17 @@ pub struct OffsetPageArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum MessagesCommand {
+    /// Search Teams chat messages globally by plain text
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u16).range(1..=25))]
+        limit: u16,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Comma-separated output fields
+        #[arg(long)]
+        fields: Option<String>,
+    },
     /// Check one send's exact client ID in the newest 50 cached desktop messages
     Status {
         #[arg(long)]

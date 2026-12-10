@@ -143,9 +143,11 @@ fn command_errors(name: &str) -> &'static [&'static str] {
         "auth status" => &["auth", "rate_limit", "api_error", "desktop_error"],
         "profile remove" => &["confirmation_required"],
         "whoami" | "list" | "channels list" => GRAPH_READ,
-        "chats list" | "messages list" | "messages recordings" | "people search" => {
-            CONVERSATION_READ
-        }
+        "chats list"
+        | "messages list"
+        | "messages search"
+        | "messages recordings"
+        | "people search" => CONVERSATION_READ,
         "messages send" | "chats create" => &[
             "auth",
             "read_only",
@@ -207,6 +209,7 @@ fn example(name: &str) -> Value {
             &["messages", "list", "--chat", "CHAT_ID", "--limit", "20"],
             None,
         ),
+        "messages search" => (&["messages", "search", "release", "--limit", "25"], None),
         "messages recordings" => (
             &[
                 "messages",
@@ -597,6 +600,50 @@ pub fn generate(command_filter: Option<&str>) -> Value {
             value
         },
         {
+            let mut value = offset_paged(
+                "messages search",
+                "Search chat messages globally by literal plain text; channels and people are excluded; desktop results cover only the synchronized local cache",
+                vec![
+                    field("id", "string"),
+                    described(
+                        field("chatId", "string"),
+                        "Containing chat ID; use it to open the conversation",
+                    ),
+                    described(nullable_field("createdDateTime", "string"), "RFC 3339"),
+                    nullable_field("sender", "string"),
+                    described(
+                        nullable_field("snippet", "string"),
+                        "Sanitized search summary, not necessarily the full message body",
+                    ),
+                    object_field(
+                        "chat",
+                        true,
+                        "Chat metadata when already available; desktop results always carry it",
+                        vec![
+                            field("id", "string"),
+                            nullable_field("topic", "string"),
+                            field("chatType", "string"),
+                        ],
+                    ),
+                ],
+            );
+            let args = value["args"].as_array_mut().unwrap();
+            args[0] = json!({"name":"--limit","type":"integer","default":25,"x-minimum":1,"x-maximum":25,"description":"Maximum results in this page; Graph accepts at most 25"});
+            args[1]["x-maximum"] = json!(crate::graph::MAX_MESSAGE_SEARCH_OFFSET);
+            args.insert(
+                0,
+                required_arg(
+                    "query",
+                    "string",
+                    "Literal plain text to find; Graph KQL operators are escaped",
+                ),
+            );
+            value["envelope_fields"] = json!({
+                "partial": {"reason": "Present as desktop_scan_limit when a bounded cache scan stopped early; partial pages have no next_offset"}
+            });
+            value
+        },
+        {
             let mut value = paged(
                 "messages recordings",
                 "List meeting recordings and transcript links found in one chat's messages, newest first; reads one page of messages unless --pages asks for more",
@@ -898,6 +945,19 @@ pub fn generate(command_filter: Option<&str>) -> Value {
                     "macOS/Windows/WSL (browser client also on Linux); chats and chat messages from the Teams client's local cache; sending needs a profile created with --allow-send"
                 )
             }
+            "messages search" if crate::desktop::MANAGED_PREVIEW => {
+                command["extensions"]["desktop"] = json!(
+                    "Unsupported: on-demand and dedicated profiles expose only rendered rows, not searchable history"
+                );
+            }
+            "messages search" => {
+                command["extensions"]["graph"] = json!(
+                    "Microsoft Search chatMessage queries using Chat.Read; literal text is quoted and KQL-looking input is escaped; channels are excluded; pages contain at most 25 raw hits"
+                );
+                command["extensions"]["desktop"] = json!(
+                    "Native and full-browser cache-backed profiles search the selected account's bounded local cache; partial scans have no continuation; on-demand/dedicated rendered-row profiles are unsupported"
+                );
+            }
             "messages recordings" if crate::desktop::MANAGED_PREVIEW => {
                 command["extensions"]["desktop"] = json!(
                     "Unsupported: the browser reads rendered rows, which carry no recording links"
@@ -978,6 +1038,7 @@ pub fn generate(command_filter: Option<&str>) -> Value {
                 "next_cursor":"cursor-paged commands: pass to --cursor for the next page; absent on the last page",
                 "next_offset":"offset-paged commands: pass to --offset for the next page; absent on the last page",
                 "truncated":"true when more records exist",
+                "partial":"messages search only: {reason: desktop_scan_limit} when a bounded desktop scan stopped early; no next_offset is returned",
                 "source":if crate::desktop::MANAGED_PREVIEW { "rendered_ui for dedicated browser chats; absent for Graph" } else { "desktop_cache for cache-backed profiles, rendered_ui for dedicated browser chats; absent for Graph" }
             },
             "error_envelope":"stderr carries {\"error\":{\"kind\",\"message\",\"retryable\"}} when stdout is not a terminal or --output json is given; rate_limit adds retry_after_seconds when Microsoft sends it; uncertain desktop sends add chatId, clientMessageId and delivery_state unknown",
@@ -993,7 +1054,7 @@ pub fn backend_capabilities() -> Value {
         "graph":{"default":true,"authentication":"delegated_oauth","api":"Microsoft Graph v1.0","account_types":["Microsoft 365 work or school"]},
         "desktop":{"experimental":true,"read_only_by_default":true,"platforms":["macos","windows","wsl","linux"],"clients":{"native":["macos","windows","wsl"],"browser":["macos","linux","wsl"],"browser-core":["macos","linux","wsl"],"on-demand":["macos","linux","wsl"],"dedicated":["macos","linux","wsl"]},"dedicated":{"account_types":["personal","work-school"],"sessions":{"personal":"desktop personal-session","work-school":"desktop work-session"},"transport":"private_pipe","history":"rendered_rows","pagination":false},"on_demand":{"account_types":["personal","work-school"],"transport":"private_pipe","background_updates":false,"browser_core_alias":true},
             "account_types":["Microsoft 365 work or school","personal Microsoft accounts"],"account_selection":"account_type_then_single_account_only",
-            "authentication":"teams_desktop_session_unverified","supported":["configuration","connection metadata","doctor","auth status","managed connect/status/disconnect/recover","delivery reconciliation by client message ID","people search","create or reuse one-to-one chats (opt-in)","chats (macos, windows, wsl; browser also on linux)","chat messages (macos, windows, wsl; browser also on linux)","send plain-text chat messages (macos, windows, wsl; browser also on linux; opt-in)","TUI (macos, windows, wsl; browser also on linux)"],
+            "authentication":"teams_desktop_session_unverified","supported":["configuration","connection metadata","doctor","auth status","managed connect/status/disconnect/recover","delivery reconciliation by client message ID","people search","create or reuse one-to-one chats (opt-in)","chats (macos, windows, wsl; browser also on linux)","chat messages (macos, windows, wsl; browser also on linux)","global chat-message search (bounded synchronized cache; native and full-browser clients)","send plain-text chat messages (macos, windows, wsl; browser also on linux; opt-in)","TUI (macos, windows, wsl; browser also on linux)"],
             "unsupported":["teams and channels","identity","channel messages, replies, mentions, attachments and edits","subscriptions","unconfirmed Teams launch or restart"],
             "requires":"native: Teams-owned loopback debugging endpoint (WSL needs Windows interop); browser: installed Chrome/Chromium/Edge with a dedicated profile and visible initial sign-in",
             "transport":{"macos":"native_loopback","windows":"windows_native","wsl":"windows_helper_stdio","browser":"dedicated_chromium_loopback"},

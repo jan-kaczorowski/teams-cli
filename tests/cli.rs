@@ -24,6 +24,52 @@ fn new_conversation_commands_declare_their_confirmation_and_bounded_search_contr
 }
 
 #[test]
+fn message_search_declares_literal_bounded_offset_paging() {
+    let output = Command::cargo_bin("teams")
+        .unwrap()
+        .args(["schema", "--command", "messages search"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command = &value["commands"][0];
+    assert_eq!(command["effects"], "read_only");
+    assert_eq!(command["pagination"]["style"], "offset");
+    assert_eq!(command["args"][0]["name"], "query");
+    assert_eq!(command["args"][1]["x-maximum"], 25);
+    assert!(
+        command["envelope_fields"]["partial"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("desktop_scan_limit")
+    );
+    assert_eq!(
+        command["extensions"]["backends"],
+        serde_json::json!(["graph", "desktop"])
+    );
+}
+
+#[test]
+fn message_search_rejects_invalid_input_before_loading_a_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    for query in ["", "  ", "bad\nquery", &"x".repeat(257)] {
+        Command::cargo_bin("teams")
+            .unwrap()
+            .env("XDG_CONFIG_HOME", temp.path())
+            .args(["messages", "search", query])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("message search must contain"));
+    }
+    Command::cargo_bin("teams")
+        .unwrap()
+        .env("XDG_CONFIG_HOME", temp.path())
+        .args(["messages", "search", "release", "--limit", "26"])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn create_chat_blocks_read_only_and_requires_confirmation_before_connecting() {
     for backend in ["graph", "desktop"] {
         let temp = tempfile::tempdir().unwrap();

@@ -485,6 +485,7 @@ impl DesktopClient {
             next_offset: None,
             truncated: value["truncated"] == true,
             source: Some("desktop_people"),
+            partial: None,
             viewer: None,
         })
     }
@@ -534,13 +535,27 @@ impl DesktopClient {
         self.read(Some(chat), limit, cursor).await
     }
 
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        limit: u16,
+        offset: usize,
+    ) -> Result<Page, AppError> {
+        let request = search_request(self.port, query, limit, offset)?;
+        self.request(request).await
+    }
+
     async fn read(
         &self,
         chat: Option<&str>,
         limit: u16,
         cursor: Option<&str>,
     ) -> Result<Page, AppError> {
-        let mut request = read_request(self.port, chat, limit, cursor)?;
+        let request = read_request(self.port, chat, limit, cursor)?;
+        self.request(request).await
+    }
+
+    async fn request(&self, mut request: Value) -> Result<Page, AppError> {
         request["account_type"] = json!(self.account);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.kind.is_browser() {
@@ -742,6 +757,18 @@ fn read_request(
         "chat_id": chat,
         "limit": limit,
         "after": after,
+    }))
+}
+
+fn search_request(port: u16, query: &str, limit: u16, offset: usize) -> Result<Value, AppError> {
+    crate::graph::validate_message_search(query, limit, offset)?;
+    Ok(json!({
+        "operation": "read",
+        "port": port,
+        "query": "search",
+        "search_query": query.trim(),
+        "limit": limit,
+        "offset": offset,
     }))
 }
 
@@ -964,12 +991,37 @@ fn read_page(reply: &Value) -> Result<Page, AppError> {
         Value::Null => None,
         next => Some(encode_cursor(next)?),
     };
+    let next_offset = match value.get("nextOffset") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(invalid)?,
+        ),
+    };
+    if next_cursor.is_some() && next_offset.is_some() {
+        return Err(invalid());
+    }
+    let partial = match value.get("partial") {
+        None | Some(Value::Null) => None,
+        Some(value) if value["reason"] == "desktop_scan_limit" => {
+            Some(crate::graph::PartialSearch {
+                reason: "desktop_scan_limit",
+            })
+        }
+        Some(_) => return Err(invalid()),
+    };
+    if partial.is_some() && next_offset.is_some() {
+        return Err(invalid());
+    }
     Ok(Page {
         items,
-        truncated: next_cursor.is_some(),
+        truncated: next_cursor.is_some() || next_offset.is_some(),
         next_cursor,
-        next_offset: None,
+        next_offset,
         source: Some("desktop_cache"),
+        partial,
         viewer: value["me"]
             .as_str()
             .filter(|me| valid_id(me))
@@ -1300,7 +1352,7 @@ mod tests {
         assert_eq!(
             scripts,
             [
-                "9c000776f04a",
+                "5da9767241e5",
                 "baa0bc29c44b",
                 "7d2b70751d6a",
                 "a29e305b13a4"
@@ -1481,6 +1533,35 @@ mod tests {
                 Err(AppError::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn search_requests_and_partial_pages_are_validated() {
+        assert_eq!(
+            search_request(9222, " release ", 25, 50).unwrap(),
+            json!({"operation":"read","port":9222,"query":"search","search_query":"release","limit":25,"offset":50})
+        );
+        assert!(search_request(9222, "bad\nquery", 25, 0).is_err());
+        let page = read_page(&reply(json!({
+            "items": [{"id":"1","chatId":CHAT,"snippet":"Release"}],
+            "nextOffset": null,
+            "partial": {"reason":"desktop_scan_limit"}
+        })))
+        .unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.next_offset, None);
+        assert_eq!(page.partial.as_ref().unwrap().reason, "desktop_scan_limit");
+        let value = serde_json::to_value(&page).unwrap();
+        assert_eq!(value["partial"], json!({"reason":"desktop_scan_limit"}));
+        assert!(
+            read_page(&reply(json!({
+                "items": [], "nextOffset": 25, "partial": {"reason":"desktop_scan_limit"}
+            })))
+            .is_err()
+        );
+        let continued = read_page(&reply(json!({"items": [], "nextOffset": 25}))).unwrap();
+        assert!(continued.truncated);
+        assert_eq!(continued.next_offset, Some(25));
     }
 
     fn reply(value: Value) -> Value {

@@ -318,6 +318,19 @@ fn read_params(request: &Value) -> Result<(u16, Value), AppError> {
         .as_u64()
         .filter(|l| (1..=200).contains(l))
         .ok_or_else(invalid)?;
+    if query == "search" {
+        let text = request["search_query"].as_str().ok_or_else(invalid)?;
+        let limit = u16::try_from(limit).map_err(|_| invalid())?;
+        let offset = request["offset"]
+            .as_u64()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(invalid)?;
+        crate::graph::validate_message_search(text, limit, offset)?;
+        return Ok((
+            port,
+            json!({"query": query, "searchQuery": text, "limit": limit, "offset": offset}),
+        ));
+    }
     let chat = match (query, request["chat_id"].as_str()) {
         ("chats", None) => "",
         ("messages", Some(chat)) if chat_id(chat) => chat,
@@ -418,6 +431,7 @@ mod tests {
     use super::*;
     use crate::desktop::{
         MAX_BODY, cdp::tests::devtools_server, owner::tests::FakeSystem, read_request,
+        search_request,
     };
     use std::sync::{
         Arc,
@@ -518,6 +532,11 @@ mod tests {
         );
         let base = read_request(9222, Some("19:a@thread.v2"), 5, None).unwrap();
         assert_eq!(read_params(&base).unwrap().1["chat"], "19:a@thread.v2");
+        let search = search_request(9222, "release", 25, 50).unwrap();
+        assert_eq!(
+            read_params(&search).unwrap().1,
+            json!({"query":"search","searchQuery":"release","limit":25,"offset":50})
+        );
         for (key, value) in [
             ("port", json!(80)),
             ("port", json!(70000)),

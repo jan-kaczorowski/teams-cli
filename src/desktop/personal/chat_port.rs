@@ -191,6 +191,7 @@ pub fn page(
         next_cursor: None,
         next_offset: None,
         source: Some("rendered_ui"),
+        partial: None,
         viewer: None,
     })
 }

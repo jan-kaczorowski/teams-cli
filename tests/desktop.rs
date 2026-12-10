@@ -189,12 +189,46 @@ fn desktop_commands_reject_before_oauth_or_tui_prompts() {
         .success();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn rendered_row_profiles_reject_global_search_before_opening_a_browser() {
+    let temp = tempfile::tempdir().unwrap();
+    cli(&temp)
+        .args([
+            "init",
+            "--backend",
+            "desktop",
+            "--desktop-client",
+            "dedicated",
+            "--desktop-account",
+            "personal",
+            "--no-login",
+        ])
+        .assert()
+        .success();
+    let output = cli(&temp)
+        .args(["messages", "search", "release"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(value["error"]["kind"], "unsupported");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rendered-row")
+    );
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn desktop_chat_reads_validate_input_before_contacting_teams() {
     let temp = tempfile::tempdir().unwrap();
     init(&temp);
     for args in [
         vec!["messages", "list", "--chat", "fixture"],
+        vec!["messages", "search", "bad\nquery"],
         vec!["chats", "list", "--cursor", "not-a-cursor"],
     ] {
         let output = cli(&temp).args(args).output().unwrap();

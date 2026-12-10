@@ -4,6 +4,14 @@ use serde_json::Value;
 use crate::error::AppError;
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+pub const MESSAGE_SEARCH_LIMIT: u16 = 25;
+pub const MAX_MESSAGE_SEARCH_OFFSET: usize = i32::MAX as usize - MESSAGE_SEARCH_LIMIT as usize;
+const MAX_MESSAGE_SEARCH_QUERY: usize = 256;
+
+#[derive(Debug, Serialize)]
+pub struct PartialSearch {
+    pub reason: &'static str,
+}
 
 #[derive(Debug, Serialize)]
 pub struct Page {
@@ -16,6 +24,8 @@ pub struct Page {
     /// Set when items come from a local cache rather than the live service.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialSearch>,
     /// The signed-in user's id when the backend knows it, so text output can say "You".
     #[serde(skip)]
     pub viewer: Option<String>,
@@ -88,8 +98,55 @@ impl GraphClient {
             next_offset: None,
             truncated,
             source: None,
+            partial: None,
             viewer: None,
         })
+    }
+
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        limit: u16,
+        offset: usize,
+    ) -> Result<Page, AppError> {
+        validate_message_search(query, limit, offset)?;
+        let body = serde_json::json!({
+            "requests": [{
+                "entityTypes": ["chatMessage"],
+                "query": {"queryString": literal_message_query(query)},
+                "from": offset,
+                "size": limit,
+            }]
+        });
+        let response = self
+            .http
+            .post(format!("{}/search/query", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::Unexpected(format!("Microsoft Graph is unreachable: {e}")))?;
+        let value = self.response_value(response).await?;
+        search_page(&value, offset)
+    }
+
+    pub async fn chat(&self, chat: &str) -> Result<Value, AppError> {
+        if !valid_message_chat_id(chat) {
+            return Err(AppError::InvalidInput("invalid chat ID".into()));
+        }
+        let mut url = url::Url::parse(&format!("{}/chats", self.base_url))
+            .map_err(|e| AppError::Unexpected(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| AppError::Unexpected("invalid Graph chat URL".into()))?
+            .push(chat);
+        url.query_pairs_mut().append_pair("$expand", "members");
+        let value = self.get_value(url.as_str()).await?;
+        if value["id"].as_str() != Some(chat) {
+            return Err(AppError::Api(
+                "Graph returned a different chat than the requested search result".into(),
+            ));
+        }
+        Ok(value)
     }
 
     /// Graph reuses the existing one-on-one chat for this pair of users.
@@ -372,6 +429,7 @@ impl GraphClient {
             next_offset: truncated.then_some(consumed),
             truncated,
             source: None,
+            partial: None,
             viewer: None,
         })
     }
@@ -430,8 +488,144 @@ fn cursor_page(page: GraphPage) -> Page {
         next_cursor: page.next_link,
         next_offset: None,
         source: None,
+        partial: None,
         viewer: None,
     }
+}
+
+pub fn validate_message_search(query: &str, limit: u16, offset: usize) -> Result<(), AppError> {
+    if query.trim().is_empty()
+        || query.trim().chars().count() > MAX_MESSAGE_SEARCH_QUERY
+        || query.chars().any(char::is_control)
+    {
+        return Err(AppError::InvalidInput(
+            "message search must contain 1–256 non-control characters".into(),
+        ));
+    }
+    if !(1..=MESSAGE_SEARCH_LIMIT).contains(&limit) {
+        return Err(AppError::InvalidInput(
+            "message search limit must be between 1 and 25".into(),
+        ));
+    }
+    if offset > MAX_MESSAGE_SEARCH_OFFSET {
+        return Err(AppError::InvalidInput(format!(
+            "message search offset must not exceed {MAX_MESSAGE_SEARCH_OFFSET}"
+        )));
+    }
+    Ok(())
+}
+
+fn literal_message_query(query: &str) -> String {
+    format!(
+        "\"{}\"",
+        query.trim().replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
+
+fn valid_message_id(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:@-".contains(&b))
+}
+
+fn valid_message_chat_id(id: &str) -> bool {
+    id == "48:notes" || id.starts_with("19:") && valid_message_id(id)
+}
+
+fn search_page(value: &Value, offset: usize) -> Result<Page, AppError> {
+    let invalid = || AppError::Api("Graph returned an invalid Teams search response".into());
+    let responses = value["value"].as_array().ok_or_else(invalid)?;
+    if responses.len() != 1 {
+        return Err(invalid());
+    }
+    let containers = responses[0]["hitsContainers"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    if containers.len() != 1 {
+        return Err(invalid());
+    }
+    let container = &containers[0];
+    let hits = container["hits"].as_array().ok_or_else(invalid)?;
+    let more = container["moreResultsAvailable"]
+        .as_bool()
+        .ok_or_else(invalid)?;
+    if more && hits.is_empty() {
+        return Err(AppError::Api(
+            "Graph reported more Teams search results without making pagination progress".into(),
+        ));
+    }
+    let mut items = Vec::new();
+    for hit in hits {
+        let resource = hit["resource"].as_object().ok_or_else(invalid)?;
+        let resource = Value::Object(resource.clone());
+        if resource["@odata.type"]
+            .as_str()
+            .is_some_and(|kind| !kind.ends_with("chatMessage"))
+        {
+            return Err(invalid());
+        }
+        let chat = resource["chatId"].as_str();
+        if chat.is_none()
+            && resource["channelIdentity"]["teamId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && resource["channelIdentity"]["channelId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        {
+            continue;
+        }
+        let chat = chat
+            .filter(|id| valid_message_chat_id(id))
+            .ok_or_else(invalid)?;
+        let id = resource["id"]
+            .as_str()
+            .filter(|id| valid_message_id(id))
+            .ok_or_else(invalid)?;
+        let created = resource["createdDateTime"]
+            .as_str()
+            .filter(|at| at.parse::<jiff::Timestamp>().is_ok());
+        let from = &resource["from"];
+        let sender = from["user"]["displayName"]
+            .as_str()
+            .or_else(|| from["emailAddress"]["name"].as_str())
+            .map(search_snippet)
+            .filter(|name| !name.is_empty());
+        let snippet = hit["summary"]
+            .as_str()
+            .map(search_snippet)
+            .filter(|s| !s.is_empty());
+        items.push(serde_json::json!({
+            "id": id,
+            "chatId": chat,
+            "createdDateTime": created,
+            "sender": sender,
+            "snippet": snippet,
+        }));
+    }
+    let next_offset = more
+        .then(|| offset.checked_add(hits.len()).ok_or_else(invalid))
+        .transpose()?;
+    Ok(Page {
+        items,
+        next_cursor: None,
+        next_offset,
+        truncated: more,
+        source: None,
+        partial: None,
+        viewer: None,
+    })
+}
+
+fn search_snippet(value: &str) -> String {
+    crate::render::html_to_text(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(500)
+        .collect()
 }
 
 pub fn validate_people_query(query: &str, limit: usize) -> Result<(), AppError> {
@@ -660,6 +854,82 @@ mod tests {
             client(&server).search_people("Alex", 20).await,
             Err(crate::error::AppError::Api(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn message_search_literalizes_kql_and_pages_raw_hits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/query"))
+            .and(body_json(json!({
+                "requests": [{
+                    "entityTypes": ["chatMessage"],
+                    "query": {"queryString": "\"from:bob \\\"release\\\" \\\\main\""},
+                    "from": 50,
+                    "size": 25,
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{"hitsContainers": [{
+                    "moreResultsAvailable": true,
+                    "hits": [
+                        {"summary": "<c0>Release</c0> is\n ready", "resource": {
+                            "@odata.type": "microsoft.graph.chatMessage",
+                            "id": "1700000000000", "chatId": "19:a@thread.v2",
+                            "createdDateTime": "2023-11-14T22:13:20Z",
+                            "from": {"user": {"displayName": "Ari\nChen"}}
+                        }},
+                        {"resource": {
+                            "@odata.type": "microsoft.graph.chatMessage", "id": "channel-1",
+                            "channelIdentity": {"teamId": "team", "channelId": "channel"}
+                        }}
+                    ]
+                }]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = client(&server)
+            .search_messages(" from:bob \"release\" \\main ", 25, 50)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0]["snippet"], "Release is ready");
+        assert_eq!(page.items[0]["sender"], "Ari Chen");
+        assert_eq!(page.next_offset, Some(52));
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn message_search_rejects_malformed_or_non_progressing_pages() {
+        for value in [
+            json!({}),
+            json!({"value":[]}),
+            json!({"value":[{"hitsContainers":[]}]}),
+            json!({"value":[{"hitsContainers":[{"hits":[],"moreResultsAvailable":true}]}]}),
+            json!({"value":[{"hitsContainers":[{"hits":[{"resource":{}}],"moreResultsAvailable":false}]}]}),
+            json!({"value":[{"hitsContainers":[{"hits":[{"resource":{"chatId":"19:a@thread.v2"}}],"moreResultsAvailable":false}]}]}),
+        ] {
+            assert!(matches!(
+                super::search_page(&value, 0),
+                Err(crate::error::AppError::Api(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn message_search_validates_input_and_offsets() {
+        for query in ["", "  ", "line\nbreak", &"x".repeat(257)] {
+            assert!(super::validate_message_search(query, 25, 0).is_err());
+        }
+        assert!(super::validate_message_search("from:bob", 26, 0).is_err());
+        assert!(
+            super::validate_message_search("ok", 25, super::MAX_MESSAGE_SEARCH_OFFSET + 1).is_err()
+        );
+        assert_eq!(
+            super::literal_message_query("  OR \"x\" \\  "),
+            "\"OR \\\"x\\\" \\\\\""
+        );
     }
 
     #[tokio::test]

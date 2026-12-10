@@ -282,6 +282,51 @@ pub fn messages(page: &Page, view: &View, continuation: &str) -> String {
     lines.join("\n")
 }
 
+pub fn search_messages(page: &Page) -> String {
+    let view = View::terminal();
+    let mut blocks = Vec::new();
+    for item in &page.items {
+        let chat = &item["chat"];
+        let title = if chat.is_object() {
+            chat_title(chat, page.viewer.as_deref())
+        } else {
+            item["chatId"]
+                .as_str()
+                .unwrap_or("Unknown chat")
+                .to_string()
+        };
+        let sender = item["sender"].as_str().unwrap_or("Unknown sender");
+        let time = view
+            .local(&item["createdDateTime"])
+            .map(|at| view.short(&at))
+            .unwrap_or_default();
+        let snippet = item["snippet"].as_str().unwrap_or("(no snippet)");
+        blocks.push(format!(
+            "{title} · {sender} · {time}\n  {}\n  {}",
+            truncate(snippet, view.width.saturating_sub(2)),
+            item["chatId"].as_str().unwrap_or_default()
+        ));
+    }
+    let mut out = if blocks.is_empty() {
+        "No matching chat messages.".into()
+    } else {
+        blocks.join("\n\n")
+    };
+    if let Some(offset) = page.next_offset {
+        out.push_str(&format!(
+            "\n\nMore results available. Continue with --offset {offset}"
+        ));
+    }
+    if page.partial.is_some() {
+        out.push_str(
+            "\n\nPartial search: the desktop scan limit was reached; results may be incomplete.",
+        );
+    } else if page.source == Some("desktop_cache") {
+        out.push_str("\n\nSearched the synchronized Teams cache on this computer; uncached history may be omitted.");
+    }
+    out
+}
+
 fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter()
         .try_fold(value, |v, key| v.get(*key))
@@ -641,8 +686,33 @@ mod tests {
             next_offset: None,
             truncated: false,
             source: None,
+            partial: None,
             viewer: viewer.map(String::from),
         }
+    }
+
+    #[test]
+    fn search_text_includes_context_and_partial_cache_warnings() {
+        let mut result = page(
+            vec![json!({
+                "id":"1","chatId":"19:a@thread.v2","sender":"Ari","snippet":"Release is green",
+                "chat":{"id":"19:a@thread.v2","topic":"Launch","chatType":"group","members":[]}
+            })],
+            None,
+        );
+        result.next_offset = Some(25);
+        let text = search_messages(&result);
+        assert!(text.contains("Launch · Ari"));
+        assert!(text.contains("Release is green"));
+        assert!(text.contains("--offset 25"));
+        let mut empty = page(Vec::new(), None);
+        empty.source = Some("desktop_cache");
+        empty.partial = Some(crate::graph::PartialSearch {
+            reason: "desktop_scan_limit",
+        });
+        let text = search_messages(&empty);
+        assert!(text.contains("No matching chat messages"));
+        assert!(text.contains("Partial search"));
     }
 
     fn scan(items: Vec<Value>, pages_read: u16, without_link: usize, unreadable: usize) -> Scan {
