@@ -151,7 +151,7 @@ even without color.
 | `pgup`/`pgdn`, `g`/`G` | Page, or jump to the oldest/newest message |
 | `o` | Load older messages in the open chat |
 | `/` | Filter chats by name or last message |
-| `s` | Search all chat messages with live results; `tab` switches between query and results focus, `j`/`k` insert text in the query or navigate results, other text or backspace in results returns to query editing, and `enter` searches immediately or opens the selected chat |
+| `s` | Search all chat messages with live results; `tab` switches between query and results focus, `j`/`k` insert text in the query or navigate results, other text or backspace in results returns to query editing, and `enter` searches immediately or opens the exact matching message |
 | `c` | Write a message in the open chat (`enter` to send, `ctrl-j` or `alt-enter` for a new line, `esc` or `ctrl-c` to close and keep the draft) |
 | `R` | Quote a message: `j`/`k` select older/newer messages, `enter` opens the reply composer, `esc` cancels |
 | `ctrl-r` | Remove the quote target while editing, keeping the draft text |
@@ -296,7 +296,7 @@ teams doctor --offline
 
 Chat, message, team and channel collections expose `--limit` and `--fields`; Graph-native collections use `--cursor`, while joined teams and channels use `--offset` because those endpoints do not accept `$top`. With a terminal they render concise text; when stdout is piped they emit JSON envelopes with continuation metadata and `truncated`.
 
-`messages search` finds literal plain text in chat messages, not people or channel messages. Graph performs the search through Microsoft Search with the existing `Chat.Read` scope and returns at most 25 results per page. Cache-backed desktop profiles search only the selected account's synchronized local Teams cache, with bounded scans; a `partial` result means the scan limit was reached and no continuation is available. On-demand and dedicated rendered-row profiles do not support global search. In the TUI, `s` opens the same search, and selecting a result opens its containing chat rather than jumping to the historical message.
+`messages search` finds literal plain text in chat messages, not people or channel messages. Graph performs the search through Microsoft Search with the existing `Chat.Read` scope and returns at most 25 results per page. Cache-backed desktop profiles search only the selected account's synchronized local Teams cache, with bounded scans; a `partial` result means the scan limit was reached and no continuation is available. On-demand and dedicated rendered-row profiles do not support global search. In the TUI, `s` opens the same search, and selecting a result opens the exact matching message, loading older history when needed. Closing and reopening search preserves its query, results, selection and scroll position.
 
 `messages send --reply-to MESSAGE_ID` creates a single-message quoted reply in a chat, not a channel-thread reply. Graph validates the target and uses `replyWithQuote` with the existing `ChatMessage.Send` scope. Cache-backed desktop profiles validate the account, chat and target before one native Teams mutation and require quote identity in the receipt. On-demand and dedicated rendered-row browser profiles reject quoted replies before prompting, reading stdin or opening a browser. Unicode emoji and ASCII emoticons are sent literally; `<3` is escaped as text, not markup.
 

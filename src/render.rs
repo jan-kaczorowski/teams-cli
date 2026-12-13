@@ -22,13 +22,13 @@ impl View {
         }
     }
 
-    fn local(&self, value: &Value) -> Option<Zoned> {
+    pub(crate) fn local(&self, value: &Value) -> Option<Zoned> {
         let ts: Timestamp = value.as_str()?.parse().ok()?;
         Some(ts.to_zoned(self.now.time_zone().clone()))
     }
 
     /// Compact time for list rows: "14:03", "Mon 14:03", "12 Oct" or "12 Oct 2025".
-    fn short(&self, at: &Zoned) -> String {
+    pub(crate) fn short(&self, at: &Zoned) -> String {
         let days = self.days_ago(at);
         if days == 0 {
             at.strftime("%H:%M").to_string()

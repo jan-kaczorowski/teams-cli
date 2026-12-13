@@ -147,6 +147,7 @@ async (p, select) => {
             rows.push({ t: time(m.originalArrivalTime), id: m.id, chat, value: {
               id: m.id, chatId: chat, createdDateTime: iso(m.originalArrivalTime),
               sender: typeof m.imDisplayName === 'string' ? m.imDisplayName : null,
+              senderId: uid(m.creator),
               _senderId: uid(m.creator),
               snippet: (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''),
             } });

@@ -1397,7 +1397,7 @@ mod tests {
         assert_eq!(
             scripts,
             [
-                "73382092f7c7",
+                "fc07d457af6f",
                 "faffd8b7b98d",
                 "7d2b70751d6a",
                 "a29e305b13a4"

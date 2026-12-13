@@ -365,6 +365,7 @@ struct Search {
     items: Vec<Value>,
     list: ListState,
     loading: bool,
+    append_pending: bool,
     error: Option<String>,
     next_offset: Option<usize>,
     partial: bool,
@@ -381,6 +382,7 @@ impl Search {
             items: Vec::new(),
             list: ListState::default(),
             loading: false,
+            append_pending: false,
             error: None,
             next_offset: None,
             partial: false,
@@ -428,6 +430,7 @@ struct CurrentMessage {
     chat: String,
     message: String,
     pending_older: Option<u64>,
+    search_target: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1105,16 +1108,20 @@ impl App {
                 }
                 match result {
                     Ok(page) => {
+                        if page.viewer.is_some() {
+                            self.viewer = page.viewer;
+                            self.rebuild(None);
+                        }
                         if let Some(search) = &mut self.search {
+                            search.append_pending = false;
                             if append {
                                 search.items.extend(page.items);
                             } else {
                                 search.items = page.items;
+                                search.list.select((!search.items.is_empty()).then_some(0));
                             }
                             search.next_offset = page.next_offset;
                             search.partial = page.partial.is_some();
-                            search.mode = SearchMode::Results;
-                            search.list.select((!search.items.is_empty()).then_some(0));
                         }
                     }
                     Err(error) => self.search_error(error.to_string()),
@@ -1138,7 +1145,19 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(metadata) => self.promote_search_result(chat, Some(metadata)),
+                    Ok(metadata) => {
+                        let message = self.search.as_ref().and_then(|search| {
+                            search
+                                .selected()
+                                .and_then(|hit| hit["id"].as_str())
+                                .map(String::from)
+                        });
+                        if let Some(message) = message {
+                            self.promote_search_result(chat, message, Some(metadata));
+                        } else {
+                            self.search_error("This search result has no message to open.");
+                        }
+                    }
                     Err(error) => self.search_error(error.to_string()),
                 }
             }
@@ -1164,6 +1183,7 @@ impl App {
                 } else {
                     thread.fetching = false;
                 }
+                let succeeded = result.is_ok();
                 match result {
                     Ok(page) => {
                         if older {
@@ -1214,7 +1234,13 @@ impl App {
                     Err(error) => thread.load = Load::failed(&error),
                 }
                 self.reconcile_message_selection(&chat, older, selection_generation);
-                self.reconcile_current_message(&chat, older, current_generation, &previous_order);
+                self.reconcile_current_message(
+                    &chat,
+                    older,
+                    current_generation,
+                    &previous_order,
+                    succeeded,
+                );
             }
             Outcome::Me(Ok(me)) => {
                 self.account = me["displayName"].as_str().map(String::from);
@@ -1452,14 +1478,25 @@ impl App {
             );
             return;
         }
-        let search_due = self.search.as_ref().is_some_and(|search| {
-            search
-                .dirty_since
-                .is_some_and(|at| at.elapsed() >= SEARCH_DEBOUNCE)
-                && !search.loading
-                && !search.promoting
-        });
-        if search_due {
+        let search_due = self.overlay == Some(Overlay::Search)
+            && self.search.as_ref().is_some_and(|search| {
+                search
+                    .dirty_since
+                    .is_some_and(|at| at.elapsed() >= SEARCH_DEBOUNCE)
+                    && !search.loading
+                    && !search.promoting
+            });
+        let search_resume_append = self.overlay == Some(Overlay::Search)
+            && self.search.as_ref().is_some_and(|search| {
+                search.append_pending
+                    && search.error.is_none()
+                    && search.next_offset.is_some()
+                    && !search.loading
+                    && !search.promoting
+            });
+        if search_resume_append {
+            self.start_search(true);
+        } else if search_due {
             self.start_search(false);
         }
         if self.on_demand() {
@@ -1584,6 +1621,7 @@ impl App {
             chat: chat.to_owned(),
             message,
             pending_older: None,
+            search_target: false,
         });
         self.current_direction = None;
         self.current_ensure_visible = false;
@@ -1601,9 +1639,76 @@ impl App {
             chat,
             message,
             pending_older: None,
+            search_target: false,
         });
         self.current_direction = Some(direction);
         self.current_ensure_visible = true;
+    }
+
+    fn set_search_target(&mut self, chat: String, message: String) {
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_message = Some(CurrentMessage {
+            chat,
+            message,
+            pending_older: None,
+            search_target: true,
+        });
+        self.current_direction = None;
+        self.current_ensure_visible = true;
+        self.scroll = usize::MAX;
+    }
+
+    fn locate_search_target(&mut self, chat: &str) {
+        if self
+            .current_message
+            .as_ref()
+            .is_none_or(|current| current.chat != chat || !current.search_target)
+        {
+            return;
+        }
+        let found = self.reply_blocks(chat).iter().any(|block| {
+            block.selectable
+                && block.id.as_deref()
+                    == self
+                        .current_message
+                        .as_ref()
+                        .map(|current| current.message.as_str())
+        });
+        if found {
+            if let Some(current) = &mut self.current_message {
+                current.pending_older = None;
+                current.search_target = false;
+            }
+            self.current_ensure_visible = true;
+            self.notice = Notice::new(Tone::Success, "Opened the matching message.");
+            return;
+        }
+        let Some(thread) = self.threads.get(chat) else {
+            return;
+        };
+        if thread.loading_older || !matches!(thread.load, Load::Ready) {
+            return;
+        }
+        if thread.cursor.is_some() {
+            self.current_generation = self.current_generation.wrapping_add(1);
+            let generation = self.current_generation;
+            if let Some(current) = &mut self.current_message {
+                current.pending_older = Some(generation);
+            }
+            self.notice = Notice::new(
+                Tone::Quiet,
+                "Finding the search match; loading older messages…",
+            );
+            self.load_messages(chat.to_owned(), true);
+        } else {
+            if let Some(current) = &mut self.current_message {
+                current.pending_older = None;
+            }
+            self.notice = Notice::new(
+                Tone::Error,
+                "The match is not available in this chat's loaded history; G returns to the newest message.",
+            );
+        }
     }
 
     fn move_current_message(&mut self, newer: bool) {
@@ -1692,6 +1797,7 @@ impl App {
         older: bool,
         generation: Option<u64>,
         previous_order: &[String],
+        succeeded: bool,
     ) {
         if self.current_message.is_none() {
             self.initialize_current_message(chat);
@@ -1702,6 +1808,18 @@ impl App {
             .as_ref()
             .is_none_or(|current| current.chat != chat)
         {
+            return;
+        }
+        if self
+            .current_message
+            .as_ref()
+            .is_some_and(|current| current.search_target)
+        {
+            if succeeded {
+                self.locate_search_target(chat);
+            } else if let Some(current) = &mut self.current_message {
+                current.pending_older = None;
+            }
             return;
         }
         let selected = self
@@ -1760,6 +1878,7 @@ impl App {
             chat: chat.to_owned(),
             message,
             pending_older: None,
+            search_target: false,
         });
         self.current_direction = None;
         self.current_ensure_visible = true;
@@ -2319,14 +2438,20 @@ impl App {
 
     fn open_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.search = Some(Search::new());
+        self.search.get_or_insert_with(Search::new);
         self.overlay = Some(Overlay::Search);
         self.search_area = None;
     }
 
     fn close_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.search = None;
+        if let Some(search) = &mut self.search {
+            if search.loading && !search.append_pending {
+                search.dirty_since = Some(Instant::now());
+            }
+            search.loading = false;
+            search.promoting = false;
+        }
         self.search_area = None;
         self.overlay = None;
     }
@@ -2343,7 +2468,13 @@ impl App {
         self.search_generation = self.search_generation.wrapping_add(1);
         if let Some(search) = &mut self.search {
             search.loading = false;
+            search.append_pending = false;
             search.mode = SearchMode::Query;
+            search.items.clear();
+            search.list = ListState::default();
+            search.error = None;
+            search.next_offset = None;
+            search.partial = false;
             search.dirty_since = Some(Instant::now());
         }
     }
@@ -2389,6 +2520,19 @@ impl App {
         if let Some(search) = &mut self.search {
             search.dirty_since = None;
         }
+        if query.is_empty() {
+            if let Some(search) = &mut self.search {
+                search.loading = false;
+                search.append_pending = false;
+                search.error = None;
+                search.executed.clear();
+                search.items.clear();
+                search.list = ListState::default();
+                search.next_offset = None;
+                search.partial = false;
+            }
+            return;
+        }
         if let Err(error) = crate::graph::validate_message_search(
             &query,
             crate::graph::MESSAGE_SEARCH_LIMIT,
@@ -2405,11 +2549,12 @@ impl App {
         };
         if let Some(search) = &mut self.search {
             search.loading = true;
+            search.append_pending = append;
             search.error = None;
             search.executed = query.clone();
             if !append {
                 search.items.clear();
-                search.list.select(None);
+                search.list = ListState::default();
                 search.next_offset = None;
                 search.partial = false;
             }
@@ -2473,6 +2618,11 @@ impl App {
         }) else {
             return;
         };
+        let Some(message) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            self.search_error("This search result has no message to open.");
+            return;
+        };
+        let message = message.to_string();
         let Some(chat) = item["chatId"].as_str().map(String::from) else {
             self.search_error("This search result has no chat to open.");
             return;
@@ -2482,11 +2632,11 @@ impl App {
             return;
         }
         if self.rows.iter().any(|row| row.id == chat) {
-            self.promote_search_result(chat, None);
+            self.promote_search_result(chat, message, None);
             return;
         }
         if item["chat"].is_object() {
-            self.promote_search_result(chat, Some(item["chat"].clone()));
+            self.promote_search_result(chat, message, Some(item["chat"].clone()));
             return;
         }
         let Some(backend) = self.backend() else {
@@ -2514,7 +2664,7 @@ impl App {
         });
     }
 
-    fn promote_search_result(&mut self, chat: String, metadata: Option<Value>) {
+    fn promote_search_result(&mut self, chat: String, message: String, metadata: Option<Value>) {
         if crate::desktop::check_chat(&chat).is_err()
             || metadata
                 .as_ref()
@@ -2542,12 +2692,12 @@ impl App {
             .as_ref()
             .map(|search| search.executed.clone())
             .filter(|query| !query.is_empty());
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.search = None;
-        self.search_area = None;
-        self.overlay = None;
+        self.close_search();
         self.focus = Focus::Thread;
+        self.clear_message_selection();
+        self.set_search_target(chat.clone(), message);
         self.open_selected();
+        self.locate_search_target(&chat);
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -2573,11 +2723,15 @@ impl App {
                 _ => {}
             },
             SearchMode::Results => match key.code {
+                KeyCode::Char('r') if search.error.is_some() => {
+                    self.start_search(search.append_pending);
+                }
                 KeyCode::Enter if search.items.is_empty() && search.error.is_some() => {
                     self.start_search(false);
                 }
                 KeyCode::Enter if search.loading && search.items.is_empty() => {}
                 KeyCode::Enter => self.open_search_result(),
+                KeyCode::Char('o') if search.next_offset.is_some() => self.start_search(true),
                 KeyCode::Tab => {
                     if let Some(search) = &mut self.search {
                         search.mode = SearchMode::Query;
@@ -3195,7 +3349,18 @@ impl App {
         let mut title = vec![
             Span::styled(" SEARCH CHAT MESSAGES ", theme.column_header()),
             Span::styled(format!("· {focus}  "), theme.muted()),
-            Span::styled(format!("{} matches", search.items.len()), theme.muted()),
+            Span::styled(
+                format!(
+                    "{} loaded{}",
+                    search.items.len(),
+                    if search.next_offset.is_some() {
+                        " · more available"
+                    } else {
+                        ""
+                    }
+                ),
+                theme.muted(),
+            ),
         ];
         if search.partial {
             title.push(Span::styled("  ·  partial cache scan", theme.error()));
@@ -3251,7 +3416,11 @@ impl App {
                 vec![
                     Line::styled(error.clone(), theme.error()),
                     Line::styled(
-                        "r retries · tab edits the query · esc closes",
+                        if search.mode == SearchMode::Query {
+                            "enter retries · edit the query · esc closes"
+                        } else {
+                            "r retries · tab edits the query · esc closes"
+                        },
                         theme.muted(),
                     ),
                 ],
@@ -3260,10 +3429,15 @@ impl App {
             return;
         }
         if search.items.is_empty() {
-            let (title, copy) = if search.executed.is_empty() {
+            let (title, copy) = if search.dirty_since.is_some() {
+                (
+                    "EDITING SEARCH",
+                    "Keep typing; results update shortly. Enter searches now.",
+                )
+            } else if search.executed.is_empty() {
                 (
                     "SEARCH ALL CHATS",
-                    "Type a message search below, then press enter.",
+                    "Type a message search below; results update as you type.",
                 )
             } else {
                 (
@@ -3299,18 +3473,32 @@ impl App {
                         .map(|row| row.title.clone())
                         .unwrap_or_else(|| "Teams chat".into())
                 };
-                let sender = hit["sender"].as_str().unwrap_or("Unknown sender");
-                let time = hit["createdDateTime"]
-                    .as_str()
-                    .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-                    .map(|at| {
-                        at.to_zoned(self.now.time_zone().clone())
-                            .strftime("%a %H:%M")
-                            .to_string()
-                    })
+                let own = self
+                    .viewer
+                    .as_deref()
+                    .is_some_and(|viewer| hit["senderId"].as_str() == Some(viewer));
+                let sender = if own {
+                    "You"
+                } else {
+                    hit["sender"].as_str().unwrap_or("Unknown sender")
+                };
+                let one_to_one = hit["chat"]["chatType"].as_str() == Some("oneOnOne")
+                    || self.chats.iter().any(|chat| {
+                        chat["id"].as_str() == Some(chat_id)
+                            && chat["chatType"].as_str() == Some("oneOnOne")
+                    });
+                let heading = if one_to_one && !own {
+                    title
+                } else {
+                    format!("{title} · {sender}")
+                };
+                let time = view
+                    .local(&hit["createdDateTime"])
+                    .map(|at| view.short(&at))
                     .unwrap_or_default();
-                let snippet = render::truncate(
+                let snippet = centered_search_snippet(
                     hit["snippet"].as_str().unwrap_or("(no snippet)"),
+                    &search.executed,
                     width.saturating_sub(2),
                 );
                 let mut snippet_line = vec![Span::styled("  ", theme.body())];
@@ -3320,10 +3508,7 @@ impl App {
                     Line::from(vec![
                         Span::styled(marker, theme.active_rule()),
                         Span::styled(
-                            render::truncate(
-                                &format!("{title} · {sender}"),
-                                width.saturating_sub(time.width() + 3),
-                            ),
+                            render::truncate(&heading, width.saturating_sub(time.width() + 3)),
                             theme.title(),
                         ),
                         Span::styled(format!(" {time}"), theme.muted()),
@@ -3338,7 +3523,7 @@ impl App {
                 if search.loading {
                     format!("  {} reading more results", self.spinner())
                 } else {
-                    "  more results load as you reach the end".into()
+                    "  o load more · automatic near the end".into()
                 },
                 theme.muted(),
             )));
@@ -3746,7 +3931,17 @@ impl App {
                     "Partial cache search; no further page is available after an incomplete scan."
                         .into()
                 } else {
-                    format!("{} results for “{}”", search.items.len(), search.executed)
+                    format!(
+                        "{} result{} loaded for “{}”{}",
+                        search.items.len(),
+                        if search.items.len() == 1 { "" } else { "s" },
+                        search.executed,
+                        if search.next_offset.is_some() {
+                            "; more available"
+                        } else {
+                            ""
+                        }
+                    )
                 };
                 frame.render_widget(
                     Paragraph::new(Line::styled(
@@ -3880,13 +4075,30 @@ impl App {
                     }
                     hints
                 }
-                Some(SearchMode::Results) => vec![
-                    ("enter", "open chat", 0),
-                    ("tab", "edit query", 0),
-                    ("j/k", "move", 1),
-                    ("type", "edit query", 2),
-                    ("esc", "close", 0),
-                ],
+                Some(SearchMode::Results) => {
+                    let mut hints = vec![
+                        ("enter", "open match", 0),
+                        ("tab", "edit query", 0),
+                        ("j/k", "move", 1),
+                        ("type", "edit query", 2),
+                        ("esc", "close", 0),
+                    ];
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.next_offset.is_some() && !search.loading)
+                    {
+                        hints.insert(3, ("o", "more results", 0));
+                    }
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.error.is_some())
+                    {
+                        hints.insert(0, ("r", "retry", 0));
+                    }
+                    hints
+                }
                 None => vec![("esc", "close", 0)],
             }
         } else if self.overlay == Some(Overlay::Filter) {
@@ -3989,7 +4201,7 @@ impl App {
             ("/", "Filter chats by name or last message"),
             (
                 "s",
-                "Search chat messages live; j/k navigate; Enter opens a chat",
+                "Search messages live; Tab enters results, Enter opens the exact match, Esc keeps state",
             ),
             ("c", "Write a message in the open chat"),
             (
@@ -4080,15 +4292,50 @@ fn search_spans(text: &str, query: &str, theme: Theme) -> Vec<Span<'static>> {
     styled_search_spans(text, query, theme.body(), theme.search_match())
 }
 
-fn styled_search_spans(
-    text: &str,
-    query: &str,
-    normal: Style,
-    highlight: Style,
-) -> Vec<Span<'static>> {
+fn centered_search_snippet(text: &str, query: &str, width: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.width() <= width {
+        return text;
+    }
+    if width < 3 {
+        return render::truncate(&text, width);
+    }
+    let room = width - 2;
+    let target = search_match_ranges(&text, query)
+        .first()
+        .map(|&(start, end)| text[..start].width() + text[start..end].width() / 2)
+        .unwrap_or(0)
+        .saturating_sub(room / 2);
+    let mut start = 0;
+    let mut column = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if column >= target {
+            break;
+        }
+        column += grapheme.width();
+        start = index + grapheme.len();
+    }
+    let mut end = start;
+    let mut used = 0;
+    for (index, grapheme) in text[start..].grapheme_indices(true) {
+        if used + grapheme.width() > room {
+            break;
+        }
+        used += grapheme.width();
+        end = start + index + grapheme.len();
+    }
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        &text[start..end],
+        if end < text.len() { "…" } else { "" }
+    )
+}
+
+fn search_match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return vec![Span::styled(text.to_string(), normal)];
+        return Vec::new();
     }
     let mut folded = String::new();
     let mut positions = Vec::new();
@@ -4100,16 +4347,26 @@ fn styled_search_spans(
         ));
         folded.push_str(&lowered);
     }
+    folded
+        .match_indices(&query)
+        .filter_map(|(start, _)| {
+            let end = start + query.len();
+            let &(original_start, _) = positions.get(start)?;
+            let &(_, original_end) = positions.get(end - 1)?;
+            Some((original_start, original_end))
+        })
+        .collect()
+}
+
+fn styled_search_spans(
+    text: &str,
+    query: &str,
+    normal: Style,
+    highlight: Style,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut cursor = 0;
-    for (start, _) in folded.match_indices(&query) {
-        let end = start + query.len();
-        let Some(&(original_start, _)) = positions.get(start) else {
-            continue;
-        };
-        let Some(&(_, original_end)) = positions.get(end - 1) else {
-            continue;
-        };
+    for (original_start, original_end) in search_match_ranges(text, query) {
         if original_start < cursor {
             continue;
         }
@@ -4689,7 +4946,7 @@ impl Theme {
                 .fg(Color::Rgb(15, 16, 28))
                 .bg(Color::Rgb(246, 183, 82))
         } else {
-            Style::default()
+            Style::default().add_modifier(Modifier::REVERSED)
         };
         style.add_modifier(Modifier::BOLD)
     }
@@ -4935,6 +5192,7 @@ fn demo_search(query: &str, offset: usize, limit: u16, now: &Zoned) -> Result<Pa
                 "chatId": chat_id,
                 "createdDateTime": message["createdDateTime"],
                 "sender": message["from"]["user"]["displayName"],
+                "senderId": message["from"]["user"]["id"],
                 "snippet": text.chars().take(500).collect::<String>(),
                 "chat": chat,
             }));
@@ -5316,6 +5574,7 @@ mod tests {
         let plain = search_spans("Janina", "janina", Theme { color: false });
         assert_eq!(plain[0].style.bg, None);
         assert!(plain[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(plain[0].style.add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
@@ -5359,7 +5618,9 @@ mod tests {
         app.tick();
         assert_eq!(app.search.as_ref().unwrap().executed, "the");
         assert!(app.search.as_ref().unwrap().items.len() > 1);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
 
+        press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(1));
         press(&mut app, KeyCode::Char('k'));
@@ -5378,7 +5639,7 @@ mod tests {
         app.search.as_mut().unwrap().dirty_since = Some(Instant::now() - SEARCH_DEBOUNCE);
         app.tick();
         assert_eq!(app.search.as_ref().unwrap().executed, "the");
-        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
     }
 
     #[test]
@@ -5395,23 +5656,22 @@ mod tests {
         type_text(&mut app, "the");
         press(&mut app, KeyCode::Enter);
         assert!(app.search.as_ref().unwrap().items.len() > 1);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        let query = draw(&mut app);
+        assert!(query.contains("· QUERY"), "{query}");
+        assert!(query.contains("tab results"), "{query}");
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.search.as_ref().unwrap().query, "thej");
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), None);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
         assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
         let results = draw(&mut app);
         assert!(results.contains("· RESULTS"), "{results}");
         assert!(results.contains("tab edit query"), "{results}");
 
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
-        let query = draw(&mut app);
-        assert!(query.contains("· QUERY"), "{query}");
-        assert!(query.contains("tab results"), "{query}");
-        type_text(&mut app, "jira work link");
-        assert_eq!(app.search.as_ref().unwrap().query, "thejira work link");
-        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
-        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
-
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(1));
         press(&mut app, KeyCode::Char('k'));
@@ -5422,19 +5682,264 @@ mod tests {
         assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
 
         press(&mut app, KeyCode::Char('x'));
-        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkx");
+        assert_eq!(app.search.as_ref().unwrap().query, "thex");
         assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), None);
         type_text(&mut app, "jk");
-        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxjk");
-        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+        assert_eq!(app.search.as_ref().unwrap().query, "thexjk");
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), None);
 
-        press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxj");
+        assert_eq!(app.search.as_ref().unwrap().query, "thexj");
         assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
         press(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxjk");
+        assert_eq!(app.search.as_ref().unwrap().query, "thexjk");
         assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+    }
+
+    #[test]
+    fn closing_and_reopening_search_preserves_results_selection_and_scroll() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "the");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        let mut terminal = Terminal::new(TestBackend::new(70, MIN_HEIGHT)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let before = app.search.as_ref().unwrap();
+        let query = before.query.clone();
+        let items = before.items.clone();
+        let selected = before.list.selected();
+        let offset = before.list.offset();
+        assert_eq!(selected, Some(2));
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        app.tick();
+        assert!(app.search.as_ref().unwrap().dirty_since.is_none());
+        press(&mut app, KeyCode::Char('s'));
+        let after = app.search.as_ref().unwrap();
+        assert_eq!(after.query, query);
+        assert_eq!(after.items, items);
+        assert_eq!(after.mode, SearchMode::Results);
+        assert_eq!(after.list.selected(), selected);
+        assert_eq!(after.list.offset(), offset);
+    }
+
+    #[test]
+    fn search_loads_older_history_until_the_exact_match_is_loaded() {
+        let mut app = demo_app();
+        let chat = "19:launch@thread.v2";
+        let target = format!("{chat}/0");
+        let items = demo_messages(chat, &app.now)
+            .items
+            .into_iter()
+            .filter(|message| message["id"] != target)
+            .collect();
+        app.threads.insert(
+            chat.into(),
+            Thread {
+                items,
+                cursor: Some("older".into()),
+                load: Load::Ready,
+                loading_older: false,
+                fetching: false,
+            },
+        );
+
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "frozen");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.current_message.as_ref().unwrap().message, target);
+        assert!(!app.current_message.as_ref().unwrap().search_target);
+        assert!(
+            app.threads[chat]
+                .items
+                .iter()
+                .any(|message| message["id"] == target)
+        );
+        assert_eq!(app.message_highlight.as_deref(), Some("frozen"));
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message.as_ref().unwrap().message,
+            format!("{chat}/1")
+        );
+    }
+
+    #[test]
+    fn whitespace_searches_are_idle_and_failures_can_be_retried() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "   ");
+        press(&mut app, KeyCode::Enter);
+        let search = app.search.as_ref().unwrap();
+        assert!(search.executed.is_empty());
+        assert!(search.items.is_empty());
+        assert!(search.error.is_none());
+        assert!(search.dirty_since.is_none());
+
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "the");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        let generation = app.search_generation;
+        app.apply(Outcome::Search {
+            generation,
+            query: "the".into(),
+            append: false,
+            result: Err(AppError::Api("temporary failure".into())),
+        });
+        assert_eq!(
+            app.search.as_ref().unwrap().error.as_deref(),
+            Some("temporary failure")
+        );
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.search.as_ref().unwrap().error.is_none());
+        assert!(!app.search.as_ref().unwrap().items.is_empty());
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
+
+        app.search.as_mut().unwrap().next_offset = Some(1);
+        let loaded = app.search.as_ref().unwrap().items.len();
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.search.as_ref().unwrap().items.len() > loaded);
+
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        assert!(app.search.as_ref().unwrap().items.is_empty());
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), None);
+    }
+
+    #[test]
+    fn reopening_after_an_interrupted_append_resumes_without_losing_results() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "the");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('j'));
+        let generation = app.search_generation;
+        let items = app.search.as_ref().unwrap().items.clone();
+        let selected = app.search.as_ref().unwrap().list.selected();
+        {
+            let search = app.search.as_mut().unwrap();
+            search.next_offset = Some(1);
+            search.loading = true;
+            search.append_pending = true;
+        }
+
+        press(&mut app, KeyCode::Esc);
+        let search = app.search.as_ref().unwrap();
+        assert!(!search.loading);
+        assert!(search.append_pending);
+        assert!(search.dirty_since.is_none());
+        assert_eq!(search.items, items);
+        assert_eq!(search.list.selected(), selected);
+
+        press(&mut app, KeyCode::Char('s'));
+        app.apply(Outcome::Search {
+            generation,
+            query: "the".into(),
+            append: true,
+            result: demo_search("the", 1, crate::graph::MESSAGE_SEARCH_LIMIT, &app.now),
+        });
+        assert_eq!(app.search.as_ref().unwrap().items, items);
+        assert!(app.search.as_ref().unwrap().append_pending);
+
+        app.tick();
+        let search = app.search.as_ref().unwrap();
+        assert!(search.items.len() > items.len());
+        assert_eq!(search.query, "the");
+        assert_eq!(search.executed, "the");
+        assert_eq!(search.mode, SearchMode::Results);
+        assert_eq!(search.list.selected(), selected);
+        assert!(!search.append_pending);
+        assert!(search.error.is_none());
+    }
+
+    #[test]
+    fn retrying_a_failed_append_fetches_only_the_next_page() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "the");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('j'));
+        let items = app.search.as_ref().unwrap().items.clone();
+        let selected = app.search.as_ref().unwrap().list.selected();
+        let generation = app.search_generation;
+        {
+            let search = app.search.as_mut().unwrap();
+            search.next_offset = Some(1);
+            search.loading = true;
+            search.append_pending = true;
+        }
+        app.apply(Outcome::Search {
+            generation,
+            query: "the".into(),
+            append: true,
+            result: Err(AppError::Api("page failed".into())),
+        });
+        assert_eq!(app.search.as_ref().unwrap().items, items);
+        assert!(app.search.as_ref().unwrap().append_pending);
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('s'));
+        app.tick();
+        assert_eq!(
+            app.search.as_ref().unwrap().error.as_deref(),
+            Some("page failed")
+        );
+        assert_eq!(app.search.as_ref().unwrap().items, items);
+
+        press(&mut app, KeyCode::Char('r'));
+        let search = app.search.as_ref().unwrap();
+        assert!(search.items.len() > items.len());
+        assert_eq!(search.items[..items.len()], items);
+        assert_eq!(search.query, "the");
+        assert_eq!(search.executed, "the");
+        assert_eq!(search.mode, SearchMode::Results);
+        assert_eq!(search.list.selected(), selected);
+        assert!(!search.append_pending);
+        assert!(search.error.is_none());
+    }
+
+    #[test]
+    fn snippets_are_single_line_and_centered_around_the_match() {
+        let text = format!(
+            "first line\n{} Needle in the middle {}",
+            "before ".repeat(30),
+            "after ".repeat(30)
+        );
+        let snippet = centered_search_snippet(&text, "needle", 36);
+        assert!(!snippet.contains('\n'));
+        assert!(snippet.width() <= 36, "{snippet}");
+        assert!(snippet.contains("Needle"), "{snippet}");
+        assert!(snippet.starts_with('…'), "{snippet}");
+        assert!(snippet.ends_with('…'), "{snippet}");
+        assert_eq!(centered_search_snippet("a  b\nc", "b", 20), "a b c");
+    }
+
+    #[test]
+    fn search_rows_use_conversation_sender_and_time_conventions() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('s'));
+        type_text(&mut app, "Thanks for the review");
+        press(&mut app, KeyCode::Enter);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("Ari Chen · You"), "{text}");
+        assert!(text.contains("07:15"), "{text}");
+        assert!(text.contains("1 loaded"), "{text}");
+        assert!(!text.contains("1 matches"), "{text}");
     }
 
     #[test]
@@ -5454,15 +5959,20 @@ mod tests {
         let search = app.search.as_ref().unwrap();
         assert_eq!(search.items.len(), 1);
         assert_eq!(search.items[0]["chatId"], "19:sam@unq.gbl.spaces");
+        let message = search.items[0]["id"].as_str().unwrap().to_string();
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert!(buffer_text(terminal.backend().buffer()).contains("Here are the slides"));
 
+        press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Enter);
-        assert!(app.search.is_none() && app.overlay.is_none());
+        assert!(app.overlay.is_none());
+        assert_eq!(app.search.as_ref().unwrap().executed, "offsite");
         assert!(app.filter.is_empty());
         assert_eq!(app.message_highlight.as_deref(), Some("offsite"));
         assert_eq!(app.selected_row().unwrap().id, "19:sam@unq.gbl.spaces");
+        assert_eq!(app.current_message.as_ref().unwrap().message, message);
+        assert!(!app.current_message.as_ref().unwrap().search_target);
         assert!(app.threads.contains_key("19:sam@unq.gbl.spaces"));
     }
 
@@ -5473,6 +5983,7 @@ mod tests {
         type_text(&mut app, "offsite");
         press(&mut app, KeyCode::Enter);
         let generation = app.search_generation;
+        let items = app.search.as_ref().unwrap().items.clone();
         app.close_search();
         app.open_search();
         app.apply(Outcome::Search {
@@ -5481,7 +5992,7 @@ mod tests {
             append: false,
             result: demo_search("offsite", 0, crate::graph::MESSAGE_SEARCH_LIMIT, &app.now),
         });
-        assert!(app.search.as_ref().unwrap().items.is_empty());
+        assert_eq!(app.search.as_ref().unwrap().items, items);
 
         let chat = "19:sam@unq.gbl.spaces";
         app.chats.retain(|value| value["id"] != chat);
@@ -5517,7 +6028,8 @@ mod tests {
             area.x + 2,
             area.y + 1,
         );
-        assert!(app.search.is_none());
+        assert!(app.overlay.is_none());
+        assert!(app.search.is_some());
         assert_eq!(app.selected_row().unwrap().id, "19:sam@unq.gbl.spaces");
     }
 

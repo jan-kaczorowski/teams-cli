@@ -685,6 +685,7 @@ fn search_page(value: &Value, offset: usize) -> Result<Page, AppError> {
             .as_str()
             .filter(|at| at.parse::<jiff::Timestamp>().is_ok());
         let from = &resource["from"];
+        let sender_id = from["user"]["id"].as_str().filter(|id| !id.is_empty());
         let sender = from["user"]["displayName"]
             .as_str()
             .or_else(|| from["emailAddress"]["name"].as_str())
@@ -699,6 +700,7 @@ fn search_page(value: &Value, offset: usize) -> Result<Page, AppError> {
             "chatId": chat,
             "createdDateTime": created,
             "sender": sender,
+            "senderId": sender_id,
             "snippet": snippet,
         }));
     }
@@ -1085,7 +1087,7 @@ mod tests {
                             "@odata.type": "microsoft.graph.chatMessage",
                             "id": "1700000000000", "chatId": "19:a@thread.v2",
                             "createdDateTime": "2023-11-14T22:13:20Z",
-                            "from": {"user": {"displayName": "Ari\nChen"}}
+                            "from": {"user": {"id": "ari-id", "displayName": "Ari\nChen"}}
                         }},
                         {"resource": {
                             "@odata.type": "microsoft.graph.chatMessage", "id": "channel-1",
@@ -1104,6 +1106,7 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0]["snippet"], "Release is ready");
         assert_eq!(page.items[0]["sender"], "Ari Chen");
+        assert_eq!(page.items[0]["senderId"], "ari-id");
         assert_eq!(page.next_offset, Some(52));
         assert!(page.truncated);
     }
