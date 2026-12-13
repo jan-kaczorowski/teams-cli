@@ -176,9 +176,37 @@ impl TeamsBackend {
             Self::Graph(client) => client.send(Some(chat), None, None, body).await,
         }
     }
-    pub async fn delivery(&self, chat: &str, id: &str) -> Result<Value, AppError> {
+    pub async fn reply_with_quote(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+        id: Option<&str>,
+    ) -> Result<Value, AppError> {
         match self {
-            Self::Desktop(client) => client.delivery(chat, id).await,
+            Self::Graph(client) => client.reply_with_quote(chat, message, body).await,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::BrowserChats(..) => Err(AppError::Unsupported(
+                "Quoted replies are unavailable on on-demand and dedicated rendered-row profiles"
+                    .into(),
+            )),
+            Self::Desktop(client) => {
+                let id = id.ok_or_else(|| {
+                    AppError::InvalidInput("desktop quoted replies need a client message ID".into())
+                })?;
+                client.reply_with_quote(chat, message, body, id).await
+            }
+        }
+    }
+
+    pub async fn delivery(
+        &self,
+        chat: &str,
+        id: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Value, AppError> {
+        match self {
+            Self::Desktop(client) => client.delivery(chat, id, reply_to).await,
             _ => Err(AppError::Unsupported("delivery reconciliation by client message ID is available on desktop profiles only; check the conversation before resending".into())),
         }
     }

@@ -253,6 +253,7 @@ enum Outcome {
     Messages {
         chat: String,
         older: bool,
+        selection_generation: Option<u64>,
         current_generation: Option<u64>,
         result: Result<Page, AppError>,
     },
@@ -403,14 +404,24 @@ enum Stage {
     ConfirmDiscard,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReplyTarget {
+    chat: String,
+    message: String,
+    sender: String,
+    preview: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Draft {
     text: String,
+    reply_target: Option<ReplyTarget>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct PendingSend {
     id: Option<String>,
+    reply_target: Option<ReplyTarget>,
 }
 
 struct CurrentMessage {
@@ -425,12 +436,19 @@ enum NavigationDirection {
     Older,
 }
 
+struct MessageSelection {
+    chat: String,
+    message: String,
+    pending_older: Option<u64>,
+}
+
 /// A draft for one chat; `cursor` is a byte offset into `text`.
 struct Compose {
     chat: String,
     text: String,
     cursor: usize,
     stage: Stage,
+    reply_target: Option<ReplyTarget>,
 }
 
 impl Compose {
@@ -516,7 +534,10 @@ impl Compose {
     }
 
     fn into_draft(self) -> Draft {
-        Draft { text: self.text }
+        Draft {
+            text: self.text,
+            reply_target: self.reply_target,
+        }
     }
 }
 
@@ -586,6 +607,8 @@ struct App {
     search: Option<Search>,
     search_generation: u64,
     message_highlight: Option<String>,
+    message_selection: Option<MessageSelection>,
+    selection_generation: u64,
     notice: Notice,
     frame: usize,
     compose: Option<Compose>,
@@ -683,6 +706,8 @@ impl App {
             search: None,
             search_generation: 0,
             message_highlight: None,
+            message_selection: None,
+            selection_generation: 0,
             notice: Notice::new(Tone::Quiet, "Reading your chats…"),
             frame: 0,
             compose: None,
@@ -924,6 +949,14 @@ impl App {
                 None
             }
         };
+        let selection_generation = if older {
+            self.message_selection
+                .as_ref()
+                .filter(|selection| selection.chat == chat)
+                .and_then(|selection| selection.pending_older)
+        } else {
+            None
+        };
         let current_generation = if older {
             self.current_message
                 .as_ref()
@@ -942,6 +975,7 @@ impl App {
                     let _ = sender.send(Outcome::Messages {
                         chat,
                         older,
+                        selection_generation,
                         current_generation,
                         result,
                     });
@@ -952,6 +986,7 @@ impl App {
                 self.apply(Outcome::Messages {
                     chat,
                     older,
+                    selection_generation,
                     current_generation,
                     result,
                 });
@@ -1110,6 +1145,7 @@ impl App {
             Outcome::Messages {
                 chat,
                 older,
+                selection_generation,
                 current_generation,
                 result,
             } => {
@@ -1177,6 +1213,7 @@ impl App {
                     }
                     Err(error) => thread.load = Load::failed(&error),
                 }
+                self.reconcile_message_selection(&chat, older, selection_generation);
                 self.reconcile_current_message(&chat, older, current_generation, &previous_order);
             }
             Outcome::Me(Ok(me)) => {
@@ -1203,7 +1240,10 @@ impl App {
                             && matches!(
                                 value["delivery_state"].as_str(),
                                 Some("delivered" | "queued")
-                            ) =>
+                            )
+                            && self.pending_sends.get(&chat).is_none_or(|pending| {
+                                pending.reply_target.is_none() || value["quote_matches"] == true
+                            }) =>
                     {
                         self.pending_sends.remove(&chat);
                         self.drafts.remove(&chat);
@@ -1235,17 +1275,27 @@ impl App {
                 match result {
                     Ok(value) => {
                         let state = crate::delivery::State::from_message(&value);
+                        let quote_matches = self.pending_sends.get(&chat).is_none_or(|pending| {
+                            pending.reply_target.as_ref().is_none_or(|target| {
+                                value["quotedMessageId"].as_str() == Some(target.message.as_str())
+                            })
+                        });
                         if value["source"] == "desktop"
-                            && matches!(
+                            && (matches!(
                                 state,
                                 crate::delivery::State::Failed | crate::delivery::State::Unknown
-                            )
+                            ) || !quote_matches)
                         {
                             if let Some(compose) = self.compose.as_mut().filter(|c| c.chat == chat)
                             {
                                 compose.stage = Stage::Unconfirmed;
                             }
-                            self.notice = Notice::new(Tone::Error, state.notice());
+                            let message: String = if quote_matches {
+                                state.notice().into()
+                            } else {
+                                "Teams did not confirm the quoted reply; inspect the conversation before resending.".into()
+                            };
+                            self.notice = Notice::new(Tone::Error, message);
                         } else {
                             if self.compose.as_ref().is_some_and(|c| c.chat == chat) {
                                 self.compose = None;
@@ -1339,6 +1389,7 @@ impl App {
             self.selected_at = Some(Instant::now());
             self.scroll = 0;
             self.message_highlight = None;
+            self.clear_message_selection();
             self.clear_current_message();
         }
         if index + 3 >= self.visible.len() && self.filter.is_empty() {
@@ -1714,18 +1765,171 @@ impl App {
         self.current_ensure_visible = true;
     }
 
+    fn clear_message_selection(&mut self) {
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.message_selection = None;
+    }
+
+    fn start_reply_selection(&mut self) {
+        if !self.can_send() {
+            self.open_compose();
+            return;
+        }
+        let Some(chat) = self.selected_row().map(|row| row.id.clone()) else {
+            return;
+        };
+        let blocks = self.reply_blocks(&chat);
+        let ordinary = self.current_message.as_ref().and_then(|current| {
+            (current.chat == chat
+                && blocks.iter().any(|block| {
+                    block.selectable && block.id.as_deref() == Some(current.message.as_str())
+                }))
+            .then(|| current.message.clone())
+        });
+        let Some(target) = ordinary.or_else(|| {
+            blocks
+                .into_iter()
+                .rev()
+                .find(|block| block.selectable)
+                .and_then(|block| block.id)
+        }) else {
+            self.notice = Notice::new(Tone::Quiet, "No loaded messages can be quoted.");
+            return;
+        };
+        self.focus = Focus::Thread;
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.message_selection = Some(MessageSelection {
+            chat,
+            message: target,
+            pending_older: None,
+        });
+    }
+
+    fn move_reply_selection(&mut self, newer: bool) {
+        let Some(selection) = self.message_selection.as_ref() else {
+            return;
+        };
+        if selection.pending_older.is_some() {
+            return;
+        }
+        let chat = selection.chat.clone();
+        let message = selection.message.clone();
+        let blocks = self.reply_blocks(&chat);
+        let Some(position) = blocks
+            .iter()
+            .position(|block| block.id.as_deref() == Some(&message))
+        else {
+            self.clear_message_selection();
+            self.notice = Notice::new(Tone::Quiet, "The selected message is no longer loaded.");
+            return;
+        };
+        let candidates: Vec<usize> = if newer {
+            ((position + 1)..blocks.len()).collect()
+        } else {
+            (0..position).rev().collect()
+        };
+        if let Some(next) = candidates
+            .into_iter()
+            .find(|&index| blocks[index].selectable)
+            .and_then(|index| blocks[index].id.clone())
+        {
+            self.selection_generation = self.selection_generation.wrapping_add(1);
+            if let Some(selection) = self.message_selection.as_mut() {
+                selection.message = next;
+            }
+            return;
+        }
+        if newer {
+            return;
+        }
+        match self.threads.get(&chat) {
+            Some(thread) if thread.loading_older => {}
+            Some(thread) if thread.cursor.is_some() => {
+                self.selection_generation = self.selection_generation.wrapping_add(1);
+                let generation = self.selection_generation;
+                if let Some(selection) = self.message_selection.as_mut() {
+                    selection.pending_older = Some(generation);
+                }
+                self.load_messages(chat, true);
+            }
+            _ => {
+                self.notice = Notice::new(Tone::Quiet, "No older messages to load.");
+            }
+        }
+    }
+
+    fn selected_reply_target(&self) -> Option<ReplyTarget> {
+        let selection = self.message_selection.as_ref()?;
+        self.reply_blocks(&selection.chat)
+            .into_iter()
+            .find(|block| {
+                block.selectable && block.id.as_deref() == Some(selection.message.as_str())
+            })
+            .map(|block| ReplyTarget {
+                chat: selection.chat.clone(),
+                message: selection.message.clone(),
+                sender: block.sender,
+                preview: block.preview,
+            })
+    }
+
+    fn open_selected_reply(&mut self) {
+        if self
+            .message_selection
+            .as_ref()
+            .is_some_and(|s| s.pending_older.is_some())
+        {
+            return;
+        }
+        if let Some(target) = self.selected_reply_target() {
+            self.open_compose_with_target(Some(target));
+        }
+    }
+
+    fn reconcile_message_selection(&mut self, chat: &str, older: bool, generation: Option<u64>) {
+        let Some(selection) = self.message_selection.as_ref() else {
+            return;
+        };
+        if selection.chat != chat {
+            return;
+        }
+        let selected = selection.message.clone();
+        let transition = older && generation.is_some() && selection.pending_older == generation;
+        let blocks = self.reply_blocks(chat);
+        let Some(position) = blocks
+            .iter()
+            .position(|block| block.id.as_deref() == Some(selected.as_str()) && block.selectable)
+        else {
+            self.clear_message_selection();
+            self.notice = Notice::new(Tone::Quiet, "The selected message is no longer available.");
+            return;
+        };
+        if transition {
+            let next = (0..position)
+                .rev()
+                .find(|&index| blocks[index].selectable)
+                .and_then(|index| blocks[index].id.clone());
+            if let Some(selection) = self.message_selection.as_mut() {
+                selection.pending_older = None;
+                if let Some(next) = next {
+                    selection.message = next;
+                }
+            }
+        }
+    }
+
     fn unsent_chat_count(&self) -> usize {
         let mut chats: HashSet<&str> = self.pending_sends.keys().map(String::as_str).collect();
         chats.extend(
             self.drafts
                 .iter()
-                .filter(|(_, draft)| !draft.text.trim().is_empty())
+                .filter(|(_, draft)| !draft.text.trim().is_empty() || draft.reply_target.is_some())
                 .map(|(chat, _)| chat.as_str()),
         );
         if let Some(compose) = self
             .compose
             .as_ref()
-            .filter(|compose| !compose.text.trim().is_empty())
+            .filter(|compose| !compose.text.trim().is_empty() || compose.reply_target.is_some())
         {
             chats.insert(&compose.chat);
         }
@@ -1747,7 +1951,7 @@ impl App {
             return;
         };
         let chat = compose.chat.clone();
-        let has_draft = !compose.text.trim().is_empty();
+        let has_draft = !compose.text.trim().is_empty() || compose.reply_target.is_some();
         let pending = self.pending_sends.contains_key(&chat);
         if has_draft {
             self.drafts.insert(chat, compose.into_draft());
@@ -1765,6 +1969,10 @@ impl App {
     }
 
     fn open_compose(&mut self) {
+        self.open_compose_with_target(None);
+    }
+
+    fn open_compose_with_target(&mut self, target: Option<ReplyTarget>) {
         let Some(chat) = self.selected_row().map(|row| row.id.clone()) else {
             return;
         };
@@ -1779,9 +1987,25 @@ impl App {
             );
             return;
         }
-        let draft = self.drafts.remove(&chat).unwrap_or_default();
+        let mut draft = self.drafts.remove(&chat).unwrap_or_default();
         let pending = self.pending_sends.contains_key(&chat);
+        if draft.reply_target.is_none() {
+            draft.reply_target = self
+                .pending_sends
+                .get(&chat)
+                .and_then(|send| send.reply_target.clone());
+        }
+        if pending && target.is_some() && target != draft.reply_target {
+            self.drafts.insert(chat, draft);
+            self.notice = Notice::new(
+                Tone::Error,
+                "Resolve the possibly-sent draft before changing its reply target.",
+            );
+            return;
+        }
+        let reply_target = target.or(draft.reply_target);
         self.focus = Focus::Thread;
+        self.clear_message_selection();
         self.compose = Some(Compose {
             chat,
             cursor: draft.text.len(),
@@ -1791,6 +2015,7 @@ impl App {
             } else {
                 Stage::Editing
             },
+            reply_target,
         });
     }
 
@@ -1859,17 +2084,21 @@ impl App {
             Stage::Editing => match key.code {
                 KeyCode::Esc => {
                     let compose = self.compose.take().expect("composer is open");
-                    if !compose.text.trim().is_empty() {
+                    if !compose.text.trim().is_empty() || compose.reply_target.is_some() {
                         let chat = compose.chat.clone();
                         self.drafts.insert(chat, compose.into_draft());
                         self.notice = Notice::new(Tone::Quiet, "Draft kept; c continues it.");
                     }
                 }
+                KeyCode::Char('r') if control && compose.reply_target.is_some() => {
+                    compose.reply_target = None;
+                    self.notice = Notice::new(Tone::Quiet, "Quote removed; draft kept.");
+                }
                 KeyCode::Char('x') if control => {
                     compose.stage = Stage::ConfirmDiscard;
                     self.notice = Notice::new(
                         Tone::Error,
-                        "Discard this draft? Press y to discard; any other key cancels.",
+                        "Discard this draft and its reply target? Press y to discard; any other key cancels.",
                     );
                 }
                 KeyCode::Char('w') if control => compose.delete_previous_word(),
@@ -1938,10 +2167,21 @@ impl App {
             return;
         };
         compose.stage = Stage::Sending;
-        let (chat, text) = (compose.chat.clone(), compose.text.clone());
-        let id = Some(crate::delivery::client_message_id());
-        self.pending_sends
-            .insert(chat.clone(), PendingSend { id: id.clone() });
+        let (chat, text, reply_target) = (
+            compose.chat.clone(),
+            compose.text.clone(),
+            compose.reply_target.clone(),
+        );
+        let graph_reply = reply_target.is_some()
+            && matches!(&self.source, Source::Live { backend, .. } if matches!(backend.as_ref(), TeamsBackend::Graph(_)));
+        let id = (!graph_reply).then(crate::delivery::client_message_id);
+        self.pending_sends.insert(
+            chat.clone(),
+            PendingSend {
+                id: id.clone(),
+                reply_target: reply_target.clone(),
+            },
+        );
         self.notice = Notice::new(Tone::Quiet, "Sending…");
         match &self.source {
             Source::Live {
@@ -1952,26 +2192,39 @@ impl App {
                 tokio::spawn(async move {
                     let result = async {
                         config::load(Some(&profile))?.1.require_writable()?;
-                        backend
-                            .send_with_id(
-                                &chat,
-                                &text,
-                                id.as_deref().expect("ordinary sends have a correlation ID"),
-                            )
-                            .await
+                        if let Some(target) = reply_target {
+                            backend
+                                .reply_with_quote(&chat, &target.message, &text, id.as_deref())
+                                .await
+                        } else {
+                            backend
+                                .send_with_id(
+                                    &chat,
+                                    &text,
+                                    id.as_deref().expect("ordinary sends have a correlation ID"),
+                                )
+                                .await
+                        }
                     }
                     .await;
                     let _ = sender.send(Outcome::Sent { chat, result });
                 });
             }
             Source::Demo => {
-                let message = json!({
+                let mut message = json!({
                     "id": format!("{chat}/sent{}", self.frame),
                     "messageType": "message",
                     "createdDateTime": self.now.timestamp().to_string(),
                     "from": {"user": demo_person("me")},
                     "body": {"contentType": "text", "content": text},
                 });
+                if let Some(target) = reply_target {
+                    message["quotedMessageId"] = json!(target.message);
+                    message["attachments"] = json!([{
+                        "contentType": "messageReference",
+                        "content": json!({"messageId": target.message}).to_string(),
+                    }]);
+                }
                 if let Some(thread) = self.threads.get_mut(&chat) {
                     thread.items.insert(0, message.clone());
                 }
@@ -2001,10 +2254,15 @@ impl App {
         };
         compose.stage = Stage::Checking;
         self.notice = Notice::new(Tone::Quiet, "Checking the original client message ID…");
+        let reply_to = self
+            .pending_sends
+            .get(&chat)
+            .and_then(|pending| pending.reply_target.as_ref())
+            .map(|target| target.message.clone());
         if let Some(backend) = self.backend() {
             let sender = self.outcomes.0.clone();
             tokio::spawn(async move {
-                let result = backend.delivery(&chat, &id).await;
+                let result = backend.delivery(&chat, &id, reply_to.as_deref()).await;
                 let _ = sender.send(Outcome::Delivery { chat, id, result });
             });
         } else {
@@ -2013,7 +2271,11 @@ impl App {
                 .get(&chat)
                 .map(|t| t.items.as_slice())
                 .unwrap_or_default();
-            let result = crate::delivery::reconcile(&chat, &id, messages);
+            let mut result = crate::delivery::reconcile(&chat, &id, messages);
+            if let Some(reply_to) = reply_to {
+                result["quote_matches"] =
+                    json!(result["quotedMessageId"].as_str() == Some(reply_to.as_str()));
+            }
             self.apply(Outcome::Delivery {
                 chat,
                 id,
@@ -2455,6 +2717,27 @@ impl App {
             Some(Overlay::ConfirmQuit { .. }) => unreachable!("quit confirmation is handled first"),
             None => {}
         }
+        if self.message_selection.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('R') => {
+                    self.clear_message_selection();
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    self.open_selected_reply();
+                    return Action::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.move_reply_selection(true);
+                    return Action::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.move_reply_selection(false);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         let half = (self.thread_height / 2).max(1);
         let in_thread = self.focus == Focus::Thread;
         match key.code {
@@ -2469,6 +2752,7 @@ impl App {
                 self.overlay = Some(Overlay::Filter);
             }
             KeyCode::Char('s') => self.open_search(),
+            KeyCode::Char('R') if in_thread => self.start_reply_selection(),
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('c') => self.open_compose(),
             KeyCode::Enter | KeyCode::Char('a') if self.sign_in_needed() => {
@@ -3214,13 +3498,15 @@ impl App {
             let above = start;
             let below = rows.len().saturating_sub(start + shown);
             let overflow_rows = u16::from(above > 0 || below > 0);
+            let reply_rows = u16::from(compose.reply_target.is_some());
             let [conversation, editor] = Layout::vertical([
                 Constraint::Min(1),
-                Constraint::Length(shown as u16 + 1 + overflow_rows),
+                Constraint::Length(shown as u16 + 1 + reply_rows + overflow_rows),
             ])
             .areas(body);
             body = conversation;
             let title = match compose.stage {
+                Stage::Editing if compose.reply_target.is_some() => " REPLY ",
                 Stage::Editing => " MESSAGE ",
                 Stage::Sending => " SENDING ",
                 Stage::Unconfirmed => " POSSIBLY SENT ",
@@ -3234,6 +3520,21 @@ impl App {
                 .title(Span::styled(title, theme.column_header()));
             let inner = block.inner(editor);
             frame.render_widget(block, editor);
+            let inner = if let Some(target) = &compose.reply_target {
+                let [target_area, text_area] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+                let preview = format!("↪ {}: {}", target.sender, target.preview);
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        render::truncate(&preview, usize::from(target_area.width)),
+                        theme.muted(),
+                    )),
+                    target_area,
+                );
+                text_area
+            } else {
+                inner
+            };
             let inner = if overflow_rows > 0 {
                 let [overflow_area, text_area] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
@@ -3345,12 +3646,17 @@ impl App {
             lines.push(Line::raw(""));
             lines.push(Line::styled("No messages in this chat yet.", theme.muted()).centered());
         }
+        let reply_selected = self
+            .message_selection
+            .as_ref()
+            .filter(|selection| selection.chat == id)
+            .map(|selection| selection.message.clone());
         let current_selected = self
             .current_message
             .as_ref()
             .filter(|current| current.chat == id)
             .map(|current| current.message.clone());
-        let selected = current_selected.clone();
+        let selected = reply_selected.clone().or(current_selected.clone());
         let mut layout = conversation_block_lines(
             &blocks,
             usize::from(body.width),
@@ -3369,7 +3675,7 @@ impl App {
         self.thread_overflow = overflow;
         self.scroll = self.scroll.min(overflow);
         let viewport = (body.width, body.height);
-        if self.current_viewport != Some(viewport) {
+        if reply_selected.is_none() && self.current_viewport != Some(viewport) {
             if current_selected.is_some() {
                 self.current_ensure_visible = true;
             }
@@ -3379,16 +3685,27 @@ impl App {
             let shown_start = overflow - self.scroll;
             let shown_end = shown_start + height;
             let visible = range.start >= shown_start && range.end <= shown_end;
-            if self.current_ensure_visible && !visible {
-                let desired_start = match self.current_direction {
-                    Some(NavigationDirection::Older) => range.start,
-                    Some(NavigationDirection::Newer) => range.end.saturating_sub(height),
-                    None if range.start < shown_start || range.len() > height => range.start,
-                    None => range.end.saturating_sub(height),
+            let reveal = reply_selected.is_some() || (self.current_ensure_visible && !visible);
+            if reveal && !visible {
+                let desired_start = if reply_selected.is_some() {
+                    if range.start < shown_start || range.len() > height {
+                        range.start
+                    } else {
+                        range.end - height
+                    }
+                } else {
+                    match self.current_direction {
+                        Some(NavigationDirection::Older) => range.start,
+                        Some(NavigationDirection::Newer) => range.end.saturating_sub(height),
+                        None if range.start < shown_start || range.len() > height => range.start,
+                        None => range.end.saturating_sub(height),
+                    }
                 };
                 self.scroll = overflow - desired_start.min(overflow);
             }
-            self.current_ensure_visible = false;
+            if reply_selected.is_none() {
+                self.current_ensure_visible = false;
+            }
         }
         let start = overflow - self.scroll;
         let mut shown: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
@@ -3451,6 +3768,15 @@ impl App {
             frame.render_widget(Paragraph::new(prompt), status);
             let x = status.x + 9 + self.filter.width() as u16;
             frame.set_cursor_position((x.min(status.right().saturating_sub(1)), status.y));
+        } else if let Some(target) = self.selected_reply_target() {
+            let text = format!("Reply to {}: {}", target.sender, target.preview);
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    render::truncate(&text, usize::from(status.width)),
+                    theme.muted(),
+                )),
+                status,
+            );
         } else {
             let style = match self.notice.tone {
                 Tone::Quiet => theme.muted(),
@@ -3505,12 +3831,16 @@ impl App {
         } else if let Some(compose) = &self.compose {
             match compose.stage {
                 Stage::Editing => {
-                    vec![
+                    let mut hints = vec![
                         ("enter", "send", 0),
                         ("ctrl-j", "new line", 1),
                         ("ctrl-x", "discard…", 1),
                         ("esc", "close, keep draft", 0),
-                    ]
+                    ];
+                    if compose.reply_target.is_some() {
+                        hints.insert(1, ("ctrl-r", "remove quote", 1));
+                    }
+                    hints
                 }
                 Stage::Sending | Stage::Checking => vec![("ctrl-c", "close, keep draft", 1)],
                 Stage::Unconfirmed => {
@@ -3567,6 +3897,13 @@ impl App {
                 ("r", "retry", 1),
                 ("q", "quit", 0),
             ]
+        } else if self.message_selection.is_some() {
+            vec![
+                ("enter", "reply", 0),
+                ("j/k", "choose message", 0),
+                ("o", "older", 2),
+                ("esc", "cancel", 0),
+            ]
         } else if self.focus == Focus::Thread {
             vec![
                 ("↑↓", "messages", 1),
@@ -3599,6 +3936,9 @@ impl App {
         {
             let rank = if self.focus == Focus::Thread { 0 } else { 2 };
             all.insert(all.len() - 3, ("c", "reply", rank));
+            if self.focus == Focus::Thread && self.message_selection.is_none() {
+                all.insert(all.len() - 3, ("R", "reply to…", 0));
+            }
         }
         let mut chosen = vec![false; all.len()];
         let mut used = 0;
@@ -3653,6 +3993,14 @@ impl App {
             ),
             ("c", "Write a message in the open chat"),
             (
+                "R",
+                "Choose a message to quote; j/k move and Enter opens the reply composer",
+            ),
+            (
+                "ctrl-r",
+                "Remove the quote target while editing, keeping the draft",
+            ),
+            (
                 "ctrl-w / alt-bs",
                 "Delete the previous word and adjacent whitespace on this line",
             ),
@@ -3660,7 +4008,10 @@ impl App {
                 "ctrl-u / ctrl-k",
                 "Delete to the start / end of the current composer line",
             ),
-            ("ctrl-x", "Discard the draft after confirmation"),
+            (
+                "ctrl-x",
+                "Discard the draft and quote target after confirmation",
+            ),
             (
                 "ctrl-c",
                 "Close the composer and keep its draft; outside, request quit",
@@ -5367,6 +5718,26 @@ mod tests {
                 .map(|current| current.message.as_str()),
             Some("19:launch@thread.v2/5")
         );
+        press(&mut app, KeyCode::Char('R'));
+        assert_eq!(
+            app.message_selection
+                .as_ref()
+                .map(|selection| selection.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.message_selection
+                .as_ref()
+                .map(|selection| selection.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
     }
 
     #[test]
@@ -5446,6 +5817,14 @@ mod tests {
                 .map(|current| current.message.as_str()),
             Some("19:launch@thread.v2/1")
         );
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('R'));
+        assert_eq!(
+            app.message_selection
+                .as_ref()
+                .map(|selection| selection.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
     }
 
     #[test]
@@ -5508,6 +5887,7 @@ mod tests {
         app.apply(Outcome::Messages {
             chat: "19:launch@thread.v2".into(),
             older: false,
+            selection_generation: None,
             current_generation: None,
             result: Ok(demo_messages("19:launch@thread.v2", &app.now)),
         });
@@ -5532,6 +5912,7 @@ mod tests {
         app.apply(Outcome::Messages {
             chat: "19:launch@thread.v2".into(),
             older: true,
+            selection_generation: None,
             current_generation: Some(generation),
             result: Ok(demo_page(vec![older])),
         });
@@ -5684,6 +6065,7 @@ mod tests {
             text: "Keep this draft".into(),
             cursor: 15,
             stage: Stage::Editing,
+            reply_target: None,
         });
         app.startup_failed(&AppError::Auth("Teams needs its browser window".into()));
         assert!(!app.can_send());
@@ -5771,6 +6153,224 @@ mod tests {
     }
 
     #[test]
+    fn reply_selection_targets_an_older_message_and_survives_draft_reopening() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(
+            app.message_selection.as_ref().map(|s| s.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(
+            app.message_selection.as_ref().map(|s| s.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+        assert!(frame_text(&mut app).contains("Reply to Mina"));
+        press(&mut app, KeyCode::Enter);
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(
+            compose.reply_target.as_ref().unwrap().message,
+            "19:launch@thread.v2/5"
+        );
+        assert!(app.message_selection.is_none());
+        type_text(&mut app, "Ship it 🙂");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(
+            app.compose
+                .as_ref()
+                .unwrap()
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .message,
+            "19:launch@thread.v2/5"
+        );
+        assert_eq!(app.compose.as_ref().unwrap().text, "Ship it 🙂");
+        assert!(frame_text(&mut app).contains("REPLY"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.compose.as_ref().unwrap().reply_target, None);
+        assert_eq!(app.compose.as_ref().unwrap().text, "Ship it 🙂");
+    }
+
+    #[test]
+    fn uncertain_send_and_reauthentication_keep_the_reply_target() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "one copy");
+        app.apply(Outcome::Sent {
+            chat: "19:launch@thread.v2".into(),
+            result: Err(AppError::Unconfirmed("may arrive".into())),
+        });
+        assert!(matches!(
+            app.compose.as_ref().unwrap().stage,
+            Stage::Unconfirmed
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(
+            app.compose
+                .as_ref()
+                .unwrap()
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .message,
+            "19:launch@thread.v2/5"
+        );
+        app.startup_failed(&AppError::Auth("sign in again".into()));
+        assert_eq!(
+            app.drafts["19:launch@thread.v2"]
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .message,
+            "19:launch@thread.v2/5"
+        );
+        let mut saved = InboxState::default();
+        app.preserve_drafts(&mut saved);
+        assert_eq!(
+            saved.drafts["19:launch@thread.v2"]
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .message,
+            "19:launch@thread.v2/5"
+        );
+    }
+
+    #[test]
+    fn older_page_transitions_are_id_based_and_cancellation_ignores_stale_outcomes() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('R'));
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Char('k'));
+        }
+        let generation = app.selection_generation;
+        app.message_selection.as_mut().unwrap().pending_older = Some(generation);
+        let older = demo_message(
+            "19:launch@thread.v2",
+            99,
+            &app.now,
+            (10_000, "jon", "<p>Older context</p>"),
+        );
+        app.apply(Outcome::Messages {
+            chat: "19:launch@thread.v2".into(),
+            older: true,
+            selection_generation: Some(generation),
+            current_generation: None,
+            result: Ok(demo_page(vec![older])),
+        });
+        assert_eq!(
+            app.message_selection.as_ref().map(|s| s.message.as_str()),
+            Some("19:launch@thread.v2/99")
+        );
+        assert_eq!(app.message_selection.as_ref().unwrap().pending_older, None);
+
+        let generation = app.selection_generation;
+        app.message_selection.as_mut().unwrap().pending_older = Some(generation);
+        app.clear_message_selection();
+        let stale = demo_message(
+            "19:launch@thread.v2",
+            100,
+            &app.now,
+            (20_000, "jon", "<p>Stale page</p>"),
+        );
+        app.apply(Outcome::Messages {
+            chat: "19:launch@thread.v2".into(),
+            older: true,
+            selection_generation: Some(generation),
+            current_generation: None,
+            result: Ok(demo_page(vec![stale])),
+        });
+        assert!(app.message_selection.is_none());
+    }
+
+    #[test]
+    fn refresh_does_not_substitute_a_missing_reply_selection() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('R'));
+        let replacement = demo_message(
+            "19:launch@thread.v2",
+            99,
+            &app.now,
+            (0, "jon", "<p>Replacement</p>"),
+        );
+        app.apply(Outcome::Messages {
+            chat: "19:launch@thread.v2".into(),
+            older: false,
+            selection_generation: None,
+            current_generation: None,
+            result: Ok(demo_page(vec![replacement])),
+        });
+        assert!(app.message_selection.is_none());
+        assert!(app.notice.text.contains("no longer available"));
+    }
+
+    #[test]
+    fn demo_reply_sends_a_reference_to_the_selected_older_message() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "On it 🙂 <3");
+        press(&mut app, KeyCode::Enter);
+        let sent = &app.threads["19:launch@thread.v2"].items[0];
+        assert_eq!(sent["body"]["content"], "On it 🙂 <3");
+        let reference: Value =
+            serde_json::from_str(sent["attachments"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(reference["messageId"], "19:launch@thread.v2/5");
+        assert!(app.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn delivery_acceptance_requires_the_original_quote_as_well_as_client_id() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Enter);
+        let target = app.compose.as_ref().unwrap().reply_target.clone();
+        let chat = app.compose.as_ref().unwrap().chat.clone();
+        let id = "100000000000000001".to_string();
+        app.pending_sends.insert(
+            chat.clone(),
+            PendingSend {
+                id: Some(id.clone()),
+                reply_target: target,
+            },
+        );
+        app.compose.as_mut().unwrap().stage = Stage::Unconfirmed;
+        app.apply(Outcome::Delivery {
+            chat: chat.clone(),
+            id: id.clone(),
+            result: Ok(json!({"found":true,"delivery_state":"delivered","quote_matches":false})),
+        });
+        assert!(app.compose.is_some());
+        app.apply(Outcome::Delivery {
+            chat,
+            id,
+            result: Ok(json!({"found":true,"delivery_state":"delivered","quote_matches":true})),
+        });
+        assert!(app.compose.is_none());
+        assert!(app.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn ordinary_compose_has_no_reply_target() {
+        let mut app = demo_app();
+        app.open_selected();
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.compose.as_ref().unwrap().reply_target, None);
+    }
+
+    #[test]
     fn quit_confirms_drafts_and_every_cancel_key_keeps_them() {
         let mut app = demo_app();
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
@@ -5805,12 +6405,26 @@ mod tests {
             "blank".into(),
             Draft {
                 text: " \n\t".into(),
+                reply_target: None,
             },
         );
         app.drafts.insert(
             "written".into(),
             Draft {
                 text: "keep".into(),
+                reply_target: None,
+            },
+        );
+        app.drafts.insert(
+            "quoted".into(),
+            Draft {
+                text: String::new(),
+                reply_target: Some(ReplyTarget {
+                    chat: "quoted".into(),
+                    message: "message".into(),
+                    sender: "Mina".into(),
+                    preview: "launch".into(),
+                }),
             },
         );
         for chat in ["written", "pending-only"] {
@@ -5818,6 +6432,7 @@ mod tests {
                 chat.into(),
                 PendingSend {
                     id: Some("100000000000000001".into()),
+                    reply_target: None,
                 },
             );
         }
@@ -5825,10 +6440,10 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         assert!(matches!(
             app.overlay,
-            Some(Overlay::ConfirmQuit { chats: 2 })
+            Some(Overlay::ConfirmQuit { chats: 3 })
         ));
         let text = frame_text(&mut app);
-        assert!(text.contains("affect 2 chats"), "{text}");
+        assert!(text.contains("affect 3 chats"), "{text}");
         assert!(text.contains("pending sends remain"), "{text}");
         assert!(text.contains("uncertain"), "{text}");
         press(&mut app, KeyCode::Char('n'));
@@ -5838,18 +6453,22 @@ mod tests {
         assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::Quit));
         assert_eq!(app.pending_sends.len(), 2);
         assert!(app.drafts.contains_key("written"));
+        assert!(app.drafts.contains_key("quoted"));
     }
 
     #[test]
-    fn ctrl_c_closes_any_composer_with_its_draft() {
+    fn ctrl_c_closes_any_composer_with_its_draft_and_quote() {
         let mut app = demo_app();
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Enter);
         app.paste("Keep 🙂");
+        let target = app.compose.as_ref().unwrap().reply_target.clone();
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.compose.is_none());
         let draft = &app.drafts["19:launch@thread.v2"];
         assert_eq!(draft.text, "Keep 🙂");
+        assert_eq!(draft.reply_target, target);
 
         press(&mut app, KeyCode::Char('/'));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -5874,10 +6493,12 @@ mod tests {
             "19:launch@thread.v2".into(),
             PendingSend {
                 id: Some("100000000000000001".into()),
+                reply_target: target.clone(),
             },
         );
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.compose.is_none());
+        assert_eq!(app.drafts["19:launch@thread.v2"].reply_target, target);
         assert!(app.pending_sends.contains_key("19:launch@thread.v2"));
 
         let mut blank = demo_app();
@@ -6009,20 +6630,24 @@ mod tests {
     }
 
     #[test]
-    fn discard_requires_confirmation_and_clears_text_only_on_yes() {
+    fn discard_requires_confirmation_and_clears_text_and_quote_only_on_yes() {
         let mut app = demo_app();
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Enter);
         app.paste("Discard 👨‍👩‍👧‍👦");
+        let target = app.compose.as_ref().unwrap().reply_target.clone();
         for cancel in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('q')] {
             app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
             assert!(app.compose.as_ref().unwrap().stage == Stage::ConfirmDiscard);
             let text = frame_text(&mut app);
             assert!(text.contains("DISCARD DRAFT?"), "{text}");
+            assert!(text.contains("reply target"), "{text}");
             press(&mut app, cancel);
             let compose = app.compose.as_ref().unwrap();
             assert!(compose.stage == Stage::Editing);
             assert_eq!(compose.text, "Discard 👨‍👩‍👧‍👦");
+            assert_eq!(compose.reply_target, target);
         }
         let text = frame_text(&mut app);
         assert!(text.contains("ctrl-x discard…"), "{text}");
@@ -6034,10 +6659,11 @@ mod tests {
     }
 
     #[test]
-    fn composer_overflow_indicators_follow_the_cursor_and_keep_send_intact() {
+    fn composer_overflow_indicators_follow_the_cursor_and_keep_reply_send_intact() {
         let mut app = demo_app();
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Enter);
         let draft = "r1\nr2\nr3\nr4\nr5\nr6\nr7\nr8";
         app.paste(draft);
         app.compose.as_mut().unwrap().cursor = "r1\nr2\nr3\nr4\nr5\n".len();
@@ -6046,6 +6672,7 @@ mod tests {
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("↑ 1 more"), "{text}");
         assert!(text.contains("↓ 2 more"), "{text}");
+        assert!(text.contains("↪ Mina"), "{text}");
         assert_eq!(app.compose.as_ref().unwrap().text, draft);
 
         press(&mut app, KeyCode::Home);
@@ -6107,6 +6734,7 @@ mod tests {
             chat.clone(),
             PendingSend {
                 id: Some("100000000000000001".into()),
+                reply_target: None,
             },
         );
         app.apply(Outcome::Sent {
@@ -6147,6 +6775,7 @@ mod tests {
             chat.clone(),
             PendingSend {
                 id: Some(id.clone()),
+                reply_target: None,
             },
         );
         app.apply(Outcome::Sent {
@@ -6223,6 +6852,7 @@ mod tests {
             result: Ok(demo_messages(&selected, &app.now)),
             chat: selected,
             older: false,
+            selection_generation: None,
             current_generation: None,
         });
         assert_eq!(

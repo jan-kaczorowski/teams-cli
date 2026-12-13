@@ -590,6 +590,10 @@ pub fn generate(command_filter: Option<&str>) -> Value {
                         "Desktop cache only; exact send correlation ID",
                     ),
                     described(
+                        nullable_field("quotedMessageId", "string"),
+                        "Desktop cache only; earlier message quoted by this message",
+                    ),
+                    described(
                         nullable_field("status", "string"),
                         "Desktop cache only; raw Teams status",
                     ),
@@ -692,7 +696,7 @@ pub fn generate(command_filter: Option<&str>) -> Value {
         {
             let mut value = single(
                 "messages send",
-                "Send one plain-text message as the signed-in user",
+                "Send one plain-text message, or quote an earlier chat message with --reply-to",
                 "non_idempotent",
                 vec![
                     described(field("id", "string"), "Message ID"),
@@ -708,6 +712,10 @@ pub fn generate(command_filter: Option<&str>) -> Value {
                         "Desktop only; correlation ID, not an idempotency key",
                     ),
                     described(
+                        nullable_field("quotedMessageId", "string"),
+                        "Desktop only; target of a confirmed quoted reply",
+                    ),
+                    described(
                         nullable_field("delivery_state", "string"),
                         "Desktop only: submitted, queued, delivered, failed or unknown",
                     ),
@@ -720,11 +728,13 @@ pub fn generate(command_filter: Option<&str>) -> Value {
             let mut args = conversation_args();
             args.push(json!({"name": "--body", "type": "string", "required": true, "x-max-length": crate::desktop::MAX_BODY,
                 "description": "Plain-text message body, or - to read it from stdin; must not be blank"}));
+            args.push(json!({"name":"--reply-to","type":"string","x-requires":["--chat"],"x-conflicts":["--team","--channel"],
+                "description":"Quote an earlier message in this chat; Graph uses replyWithQuote, cache-backed desktop uses Teams' native quoted send; unsupported on rendered-row browser profiles"}));
             value["args"] = json!(args);
             value["confirmation_bypass_arg"] = json!("--yes");
             value
         },
-        json!({"name":"tui", "description":"Open the keyboard-first terminal interface; reopens an opted-in browser session on an interactive terminal; offers a confirmed Teams debugging restart on WSL when no endpoint listens; Enter sends a chat message on a profile that allows writes", "effects":"non_idempotent", "output_kind":"opaque", "media_type":"text/plain", "requires_tty":true, "args":[arg("--demo", "boolean", "Use deterministic sample data"), arg("--snapshot", "boolean", "Print one ANSI-free demo frame")]}),
+        json!({"name":"tui", "description":"Open the keyboard-first terminal interface; reopens an opted-in browser session on an interactive terminal; offers a confirmed Teams debugging restart on WSL when no endpoint listens; Enter sends a chat message or selected quoted reply on a profile that allows writes", "effects":"non_idempotent", "output_kind":"opaque", "media_type":"text/plain", "requires_tty":true, "args":[arg("--demo", "boolean", "Use deterministic sample data"), arg("--snapshot", "boolean", "Print one ANSI-free demo frame")]}),
         {
             let mut value = single(
                 "doctor",
@@ -780,6 +790,14 @@ pub fn generate(command_filter: Option<&str>) -> Value {
             field("found", "boolean"),
             nullable_field("id", "string"),
             nullable_field("status", "string"),
+            described(
+                nullable_field("quotedMessageId", "string"),
+                "Quote target found with the original client ID, when present",
+            ),
+            described(
+                nullable_field("quote_matches", "boolean"),
+                "Whether the cached quote target matches the intended reply; only quoted delivery checks",
+            ),
             field("delivery_state", "string"),
             field("source", "string"),
             field("scope", "string"),
@@ -925,7 +943,7 @@ pub fn generate(command_filter: Option<&str>) -> Value {
         }});
         match command["name"].as_str().unwrap_or_default() {
             "desktop personal-session" | "desktop work-session" => {
-                command["extensions"]["protocol"] = json!({"version":1,"transport":"stdio","on_demand":true,"requests":["chats","open","history","send","close"],"send":"One submission to the selected chat. Requires a writable profile. Never retry an unknown outcome.","history":"Only the explicitly opened chat can be read. Both lists contain only rows presently rendered in Teams."});
+                command["extensions"]["protocol"] = json!({"version":1,"transport":"stdio","on_demand":true,"requests":["chats","open","history","send","close"],"send":"One submission to the selected chat. Requires a writable profile. reply_to is explicitly unsupported and never falls through to plain send. Never retry an unknown outcome.","history":"Only the explicitly opened chat can be read. Both lists contain only rows presently rendered in Teams."});
             }
             "desktop chat-port" => {
                 command["extensions"]["protocol"] = json!({"version":1,"transport":"tls_loopback","profile":"on_demand","clients":"Use --yes --via-chat-port with chats list, messages list or messages send.","replies":"Requires --allow-replies and a writable profile.","lifetime":"stdin EOF stops the listener."});
@@ -978,7 +996,7 @@ pub fn generate(command_filter: Option<&str>) -> Value {
             }
             "messages send" => {
                 command["extensions"]["desktop"] = json!(
-                    "macOS/Windows/WSL (browser client also on Linux); plain-text chat messages through the running Teams window; needs a profile created with `init --allow-send`; prompts on a terminal and needs --yes otherwise; results carry source \"desktop\", clientMessageId and Teams' status"
+                    "macOS/Windows/WSL (browser client also on Linux); plain-text chat messages and native quoted replies through the running Teams window; needs a profile created with `init --allow-send`; prompts on a terminal and needs --yes otherwise; results carry source \"desktop\", clientMessageId, quote identity when present and Teams' status; on-demand/dedicated rendered-row profiles do not support --reply-to"
                 )
             }
             "people search" => {
@@ -1054,8 +1072,8 @@ pub fn backend_capabilities() -> Value {
         "graph":{"default":true,"authentication":"delegated_oauth","api":"Microsoft Graph v1.0","account_types":["Microsoft 365 work or school"]},
         "desktop":{"experimental":true,"read_only_by_default":true,"platforms":["macos","windows","wsl","linux"],"clients":{"native":["macos","windows","wsl"],"browser":["macos","linux","wsl"],"browser-core":["macos","linux","wsl"],"on-demand":["macos","linux","wsl"],"dedicated":["macos","linux","wsl"]},"dedicated":{"account_types":["personal","work-school"],"sessions":{"personal":"desktop personal-session","work-school":"desktop work-session"},"transport":"private_pipe","history":"rendered_rows","pagination":false},"on_demand":{"account_types":["personal","work-school"],"transport":"private_pipe","background_updates":false,"browser_core_alias":true},
             "account_types":["Microsoft 365 work or school","personal Microsoft accounts"],"account_selection":"account_type_then_single_account_only",
-            "authentication":"teams_desktop_session_unverified","supported":["configuration","connection metadata","doctor","auth status","managed connect/status/disconnect/recover","delivery reconciliation by client message ID","people search","create or reuse one-to-one chats (opt-in)","chats (macos, windows, wsl; browser also on linux)","chat messages (macos, windows, wsl; browser also on linux)","global chat-message search (bounded synchronized cache; native and full-browser clients)","send plain-text chat messages (macos, windows, wsl; browser also on linux; opt-in)","TUI (macos, windows, wsl; browser also on linux)"],
-            "unsupported":["teams and channels","identity","channel messages, replies, mentions, attachments and edits","subscriptions","unconfirmed Teams launch or restart"],
+            "authentication":"teams_desktop_session_unverified","supported":["configuration","connection metadata","doctor","auth status","managed connect/status/disconnect/recover","delivery reconciliation by client message ID","people search","create or reuse one-to-one chats (opt-in)","chats (macos, windows, wsl; browser also on linux)","chat messages (macos, windows, wsl; browser also on linux)","global chat-message search (bounded synchronized cache; native and full-browser clients)","send plain-text chat messages and native quoted replies (macos, windows, wsl; browser also on linux; opt-in)","TUI (macos, windows, wsl; browser also on linux)"],
+            "unsupported":["teams and channels","identity","channel messages and channel replies, mentions, attachments and edits","quoted replies on on-demand/dedicated rendered-row profiles","subscriptions","unconfirmed Teams launch or restart"],
             "requires":"native: Teams-owned loopback debugging endpoint (WSL needs Windows interop); browser: installed Chrome/Chromium/Edge with a dedicated profile and visible initial sign-in",
             "transport":{"macos":"native_loopback","windows":"windows_native","wsl":"windows_helper_stdio","browser":"dedicated_chromium_loopback"},
             "chat_source":"desktop_cache","session_verified":false,"default_port":crate::config::DEFAULT_DESKTOP_PORT}

@@ -345,6 +345,58 @@ impl GraphClient {
             .map_err(|_| unconfirmed())
     }
 
+    pub async fn reply_with_quote(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+    ) -> Result<Value, AppError> {
+        validate_reply_input(chat, message, body)?;
+        let target_url = format!("{}/chats/{chat}/messages/{message}", self.base_url);
+        let target = self.get_value(&target_url).await?;
+        if target["id"].as_str() != Some(message)
+            || !matches!(target["messageType"].as_str(), None | Some("message"))
+            || target["deleted"].as_bool() == Some(true)
+            || target["deletedDateTime"].is_string()
+            || target["chatId"].as_str().is_some_and(|id| id != chat)
+        {
+            return Err(AppError::InvalidInput(
+                "the selected message is not a quotable message in this chat".into(),
+            ));
+        }
+        let url = format!("{}/chats/{chat}/messages/replyWithQuote", self.base_url);
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({
+                "messageIds": [message],
+                "replyMessage": {"body": {"contentType": "text", "content": body}},
+            }))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() || error.is_builder() {
+                    AppError::Unexpected(format!("Microsoft Graph is unreachable: {error}"))
+                } else {
+                    unconfirmed()
+                }
+            })?;
+        if matches!(response.status().as_u16(), 408 | 500 | 502 | 504) {
+            return Err(unconfirmed());
+        }
+        let value: Value = self
+            .checked(response)
+            .await?
+            .json()
+            .await
+            .map_err(|_| unconfirmed())?;
+        if value["id"].as_str().is_none_or(str::is_empty) || !has_quote_reference(&value, message) {
+            return Err(unconfirmed());
+        }
+        Ok(value)
+    }
+
     async fn get_value(&self, url: &str) -> Result<Value, AppError> {
         let response = self
             .http
@@ -467,6 +519,52 @@ impl GraphClient {
             _ => Err(AppError::Api(format!("{message} ({status})"))),
         }
     }
+}
+
+pub fn validate_reply_target(chat: &str, message: &str) -> Result<(), AppError> {
+    let valid_id = |id: &str| {
+        (1..=256).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:@-".contains(&byte))
+    };
+    if !((chat.starts_with("19:") || chat == "48:notes") && valid_id(chat)) {
+        return Err(AppError::InvalidInput("invalid Teams chat ID".into()));
+    }
+    if !valid_id(message) {
+        return Err(AppError::InvalidInput("invalid Teams message ID".into()));
+    }
+    Ok(())
+}
+
+fn validate_reply_input(chat: &str, message: &str, body: &str) -> Result<(), AppError> {
+    validate_reply_target(chat, message)?;
+    if !crate::desktop::valid_body(body) {
+        return Err(AppError::InvalidInput(format!(
+            "message body must be non-empty plain text of at most {} characters",
+            crate::desktop::MAX_BODY
+        )));
+    }
+    Ok(())
+}
+
+fn has_quote_reference(message: &Value, target: &str) -> bool {
+    message["attachments"]
+        .as_array()
+        .is_some_and(|attachments| {
+            attachments.iter().any(|attachment| {
+                if attachment["contentType"] != "messageReference" {
+                    return false;
+                }
+                match &attachment["content"] {
+                    Value::String(content) => serde_json::from_str::<Value>(content)
+                        .ok()
+                        .is_some_and(|content| content["messageId"].as_str() == Some(target)),
+                    Value::Object(content) => content["messageId"].as_str() == Some(target),
+                    _ => false,
+                }
+            })
+        })
 }
 
 fn unconfirmed() -> AppError {
@@ -793,6 +891,116 @@ mod tests {
         let mut client = super::GraphClient::new("test-token".into());
         client.base_url = server.uri();
         client
+    }
+
+    #[tokio::test]
+    async fn quoted_reply_preflights_the_target_and_preserves_unicode() {
+        let server = MockServer::start().await;
+        let chat = "19:a@thread.v2";
+        let target = "1700000000000";
+        Mock::given(method("GET"))
+            .and(path(format!("/chats/{chat}/messages/{target}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":target,"chatId":chat,"messageType":"message"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/chats/{chat}/messages/replyWithQuote")))
+            .and(body_json(json!({
+                "messageIds":[target],
+                "replyMessage":{"body":{"contentType":"text","content":"On it 🙂 <3"}}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id":"1700000000001",
+                "attachments":[{"contentType":"messageReference",
+                    "content":json!({"messageId":target}).to_string()}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let value = client(&server)
+            .reply_with_quote(chat, target, "On it 🙂 <3")
+            .await
+            .unwrap();
+        assert_eq!(value["id"], "1700000000001");
+        assert!(value.get("clientMessageId").is_none());
+    }
+
+    #[tokio::test]
+    async fn quoted_reply_refuses_missing_targets_and_unconfirmed_receipts() {
+        let server = MockServer::start().await;
+        let chat = "19:a@thread.v2";
+        let target = "1700000000000";
+        Mock::given(method("GET"))
+            .and(path(format!("/chats/{chat}/messages/{target}")))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"error":{"message":"missing target"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client(&server)
+                .reply_with_quote(chat, target, "hello")
+                .await,
+            Err(crate::error::AppError::NotFound(_))
+        ));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":target,"chatId":chat,"messageType":"message"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":"ordinary"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client(&server)
+                .reply_with_quote(chat, target, "hello")
+                .await,
+            Err(crate::error::AppError::Unconfirmed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn quoted_reply_post_timeout_is_unconfirmed_and_not_retried() {
+        let server = MockServer::start().await;
+        let chat = "19:a@thread.v2";
+        let target = "1700000000000";
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":target,"chatId":chat,"messageType":"message"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(408))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client(&server)
+                .reply_with_quote(chat, target, "hello")
+                .await,
+            Err(crate::error::AppError::Unconfirmed(_))
+        ));
     }
 
     async fn directory(server: &MockServer, recipient_upn: &str, user_type: &str) {

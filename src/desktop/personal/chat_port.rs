@@ -30,9 +30,18 @@ type Selected = (String, Profile);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
-    Chats { limit: u16 },
-    History { chat: String, limit: u16 },
-    Send { chat: String, body: String },
+    Chats {
+        limit: u16,
+    },
+    History {
+        chat: String,
+        limit: u16,
+    },
+    Send {
+        chat: String,
+        body: String,
+        reply_to: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -203,6 +212,7 @@ pub fn reply(selected: &Selected, chat: &str, body: &str) -> Result<Value, AppEr
         Operation::Send {
             chat: chat.into(),
             body: body.into(),
+            reply_to: None,
         },
     )
 }
@@ -219,7 +229,17 @@ async fn execute(
         ));
     }
     let (chat, limit) = match operation {
-        Operation::Send { chat, body } => {
+        Operation::Send {
+            chat,
+            body,
+            reply_to,
+        } => {
+            if reply_to.is_some() {
+                return Err(AppError::Unsupported(
+                    "Quoted replies are unavailable through the dedicated-browser chat port."
+                        .into(),
+                ));
+            }
             if !allow_replies {
                 return Err(AppError::ReadOnly(
                     "Replies are off for this chat port.".into(),

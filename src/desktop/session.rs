@@ -280,9 +280,17 @@ fn send_params(request: &Value) -> Result<(u16, Value), AppError> {
         .as_str()
         .filter(|id| id.len() == 18 && id.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(invalid)?;
+    let reply_to = match request.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(message)) => {
+            crate::graph::validate_reply_target(chat, message)?;
+            Some(message.as_str())
+        }
+        Some(_) => return Err(invalid()),
+    };
     Ok((
         port,
-        json!({"chat": chat, "content": content, "clientMessageId": id}),
+        json!({"chat": chat, "content": content, "clientMessageId": id, "replyTo": reply_to}),
     ))
 }
 
@@ -809,6 +817,10 @@ mod tests {
         assert_eq!(params["chat"], "19:a@thread.v2");
         assert_eq!(params["content"], "hi <b>\nthere");
         assert_eq!(params["clientMessageId"].as_str().unwrap().len(), 18);
+        assert!(params["replyTo"].is_null());
+        let mut quoted = base.clone();
+        quoted["reply_to"] = json!("1700000000000");
+        assert_eq!(send_params(&quoted).unwrap().1["replyTo"], "1700000000000");
         for (key, value) in [
             ("port", json!(80)),
             ("chat_id", json!("19:a'); x")),
@@ -819,6 +831,8 @@ mod tests {
             ("body", Value::Null),
             ("client_message_id", json!("12345")),
             ("client_message_id", json!("12345678901234567x")),
+            ("reply_to", json!(42)),
+            ("reply_to", json!("bad/id")),
         ] {
             let mut request = base.clone();
             request[key] = value;

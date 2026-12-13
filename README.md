@@ -153,9 +153,11 @@ even without color.
 | `/` | Filter chats by name or last message |
 | `s` | Search all chat messages with live results; `tab` switches between query and results focus, `j`/`k` insert text in the query or navigate results, other text or backspace in results returns to query editing, and `enter` searches immediately or opens the selected chat |
 | `c` | Write a message in the open chat (`enter` to send, `ctrl-j` or `alt-enter` for a new line, `esc` or `ctrl-c` to close and keep the draft) |
+| `R` | Quote a message: `j`/`k` select older/newer messages, `enter` opens the reply composer, `esc` cancels |
+| `ctrl-r` | Remove the quote target while editing, keeping the draft text |
 | `ctrl-w`, `alt-backspace` | Delete the previous word and adjacent whitespace on the current composer line |
 | `ctrl-u`, `ctrl-k` | Delete from the cursor to the start/end of the current composer line |
-| `ctrl-x` | Ask for confirmation, then discard the draft and close the composer; any other key cancels |
+| `ctrl-x` | Ask for confirmation, then discard the draft and its reply target and close the composer; any other key cancels |
 | `r` | Refresh now |
 | `?` | Show every key; in help, `j`/`k` or arrows scroll, `pgup`/`pgdn` page, `g`/`G` or `home`/`end` jump, and `esc`, `?`, `q` or `enter` closes |
 | `q`, `ctrl-c` outside the composer | Quit immediately with no unsent work; otherwise ask for confirmation (`y` quits, any other key cancels) |
@@ -175,14 +177,20 @@ you press `enter` (in terminals supporting bracketed paste). Unicode emoji and A
 emoticons are preserved, and cursor movement, deletion, wrapping and previews keep
 compound emoji graphemes intact. When more than five visual rows are present, moving
 the cursor scrolls the composer implicitly and `↑ N more` / `↓ N more` show how many
-rows are hidden.
+rows are hidden. `R` selects any loaded message, including a non-latest
+one, for a native quoted reply; moving past the oldest loaded message requests older
+history. The target is shown in the composer and stays with the draft through closing,
+reauthentication and uncertain sends. `ctrl-r` removes only the quote target.
 
-Like `messages send`, a send is never retried: if it fails, the draft is kept, the chat
-reloads so you can see whether it arrived, and nothing is resent until you explicitly
-confirm it. Drafts live in memory only. Quitting with a nonblank draft or pending send
-first shows how many chats are affected and warns that those memory-only drafts will be
-lost; `y` confirms and `esc`, `n`, or any other ordinary key cancels. Pending sends are
-never automatically retried or resolved by quitting.
+Like `messages send`, a send is never retried: if it fails, the draft and any reply
+target are kept, the chat reloads so you can see whether it arrived, and nothing is
+resent until you explicitly confirm it. Graph quoted replies do not have a client
+correlation ID, so inspect the conversation before resending an uncertain result.
+Desktop delivery checks match both the original client ID and quote target. Drafts live
+in memory only. Quitting with a nonblank draft, reply target, or pending send first
+shows how many chats are affected and warns that those memory-only drafts will be lost;
+`y` confirms and `esc`, `n`, or any other ordinary key cancels. Pending sends are never
+automatically retried or resolved by quitting.
 
 The TUI is also the recovery path: an unconfigured profile, missing credential,
 expired refresh session, or Microsoft `401` opens a focused connection screen.
@@ -274,6 +282,7 @@ teams messages recordings --chat CHAT_ID  # recording and transcript links poste
 teams auth login --channel-history  # once, with administrator approval
 teams messages list --team TEAM_ID --channel CHANNEL_ID
 teams messages send --chat CHAT_ID --body "On it."
+teams messages send --chat CHAT_ID --reply-to MESSAGE_ID --body "On it 🙂 <3"
 printf 'Status update' | teams messages send --chat CHAT_ID --body -
 teams auth status
 teams auth status --offline
@@ -288,6 +297,8 @@ teams doctor --offline
 Chat, message, team and channel collections expose `--limit` and `--fields`; Graph-native collections use `--cursor`, while joined teams and channels use `--offset` because those endpoints do not accept `$top`. With a terminal they render concise text; when stdout is piped they emit JSON envelopes with continuation metadata and `truncated`.
 
 `messages search` finds literal plain text in chat messages, not people or channel messages. Graph performs the search through Microsoft Search with the existing `Chat.Read` scope and returns at most 25 results per page. Cache-backed desktop profiles search only the selected account's synchronized local Teams cache, with bounded scans; a `partial` result means the scan limit was reached and no continuation is available. On-demand and dedicated rendered-row profiles do not support global search. In the TUI, `s` opens the same search, and selecting a result opens its containing chat rather than jumping to the historical message.
+
+`messages send --reply-to MESSAGE_ID` creates a single-message quoted reply in a chat, not a channel-thread reply. Graph validates the target and uses `replyWithQuote` with the existing `ChatMessage.Send` scope. Cache-backed desktop profiles validate the account, chat and target before one native Teams mutation and require quote identity in the receipt. On-demand and dedicated rendered-row browser profiles reject quoted replies before prompting, reading stdin or opening a browser. Unicode emoji and ASCII emoticons are sent literally; `<3` is escaped as text, not markup.
 
 To message someone for the first time, use `people search` to find their verified
 identity in the active profile. Search accepts a name or email prefix of 2–256
@@ -351,9 +362,10 @@ teams init --profile local --backend desktop --desktop-port 19222 --desktop-acco
 # macOS/Windows/WSL: read chats and chat messages
 teams --profile local chats list --limit 20
 teams --profile local messages list --chat '19:...@thread.v2'
-# macOS/Windows/WSL: opt in to sending plain-text chat messages
+# macOS/Windows/WSL: opt in to sending plain-text chat messages and quoted replies
 teams init --profile local --backend desktop --desktop-port 19222 --desktop-account personal --allow-send --no-login
 teams --profile local messages send --chat '19:...@thread.v2' --body 'On my way'
+teams --profile local messages send --chat '19:...@thread.v2' --reply-to MESSAGE_ID --body 'On my way 🙂'
 ```
 
 Personal-account read, send and readback have been tested with released binaries
@@ -387,8 +399,9 @@ platforms still need photo-specific runtime validation.
 
 Desktop profiles are read-only unless created with `init --allow-send`;
 `TEAMS_READ_ONLY=true` still blocks sending, but `TEAMS_READ_ONLY=false` cannot unlock a
-desktop profile. With the opt-in, `messages send --chat` sends one plain-text message
-through the running Teams window, the same way its Send button does: Teams performs the
+desktop profile. With the opt-in, `messages send --chat` sends one plain-text message,
+and `--reply-to` sends a native quoted reply, through the running Teams window, the same
+way its Send button does: Teams performs the
 request with its own sign-in, and nothing is shown or clicked in its window. Each send
 asks for confirmation on a terminal and requires `--yes` otherwise. The listener is
 verified again and a fresh connection to the Teams main window is used for every send,
@@ -398,8 +411,10 @@ before sending again. Teams queues
 the message like any other, so a send made just before Teams closes goes out when Teams
 next starts. The result has the Graph send shape plus `"source": "desktop"`,
 `clientMessageId`, Teams' own `status` and a normalized `delivery_state`:
-`submitted`, `queued`, `delivered`, `failed` or `unknown`. A successful submission is
-not proof of delivery. `doctor` checks that the send path is still recognised
+`submitted`, `queued`, `delivered`, `failed` or `unknown`. Quoted replies also carry
+`quotedMessageId`; the TUI accepts a delivery check only when both the original client
+ID and intended quote target match. A successful submission is not proof of delivery.
+`doctor` checks that the send path is still recognised
 without sending anything. On a read-only profile the `desktop_send` check never fails;
 its detail says whether the send interface is recognised, so you know before re-running
 `init` with `--allow-send`.
@@ -420,8 +435,9 @@ unlock ordinary sending. Queued results are labelled queued rather than sent.
 
 Desktop supports people search and one-to-one chat creation through the selected
 Teams client's own session. Creation requires a profile with `--allow-send` and
-sends no message. Teams, channels, identity commands, subscriptions,
-replies, mentions, attachments and edits return `unsupported` on desktop. The TUI
+sends no message. Teams, channels, identity commands, subscriptions, channel replies,
+mentions, attachments and edits return `unsupported` on desktop. On-demand and dedicated
+rendered-row profiles also reject quoted replies. The TUI
 reads chats from the same cache and sends through the same path as `messages send`.
 Existing profiles without a backend field
 continue to use Graph; Graph remains the default for `init`.

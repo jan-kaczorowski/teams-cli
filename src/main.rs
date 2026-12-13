@@ -258,7 +258,7 @@ async fn dispatch(cli: Cli, out: Output) -> Result<(), AppError> {
             }
             let value = client(profile_arg)
                 .await?
-                .delivery(&chat, &client_message_id)
+                .delivery(&chat, &client_message_id, None)
                 .await?;
             out.value(&value, || format!("Delivery: {}. Checked newest 50 cached messages; an absent result does not prove failure.", value["delivery_state"].as_str().unwrap_or("unknown")))
         }
@@ -335,10 +335,26 @@ async fn dispatch(cli: Cli, out: Output) -> Result<(), AppError> {
                     team,
                     channel,
                     body,
+                    reply_to,
                 },
         } => {
             let (_selected_name, profile) = config::load(profile_arg)?;
             profile.require_writable()?;
+            if let Some(message) = reply_to.as_deref() {
+                let chat = chat
+                    .as_deref()
+                    .expect("clap requires --chat with --reply-to");
+                graph::validate_reply_target(chat, message)?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if profile.backend == BackendKind::Desktop
+                    && desktop::personal::dedicated_profile(&profile)
+                {
+                    return Err(AppError::Unsupported(
+                        "Quoted replies are unavailable on on-demand and dedicated rendered-row profiles"
+                            .into(),
+                    ));
+                }
+            }
             // Desktop sends are refused before reading a body from stdin when they cannot go ahead.
             let desktop_chat = match (profile.backend, chat.as_deref()) {
                 (BackendKind::Desktop, Some(chat)) => {
@@ -362,7 +378,7 @@ async fn dispatch(cli: Cli, out: Output) -> Result<(), AppError> {
             if let Some(chat) = desktop_chat
                 && !yes
             {
-                confirm_desktop_send(chat, &body)?;
+                confirm_desktop_send(chat, &body, reply_to.as_deref())?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let (Some(chat), None, None) = (&chat, &team, &channel)
@@ -374,10 +390,24 @@ async fn dispatch(cli: Cli, out: Output) -> Result<(), AppError> {
                     "Teams confirmed the message in the selected conversation.".into()
                 });
             }
+            let reply_id = (profile.backend == BackendKind::Desktop && reply_to.is_some())
+                .then(teams_cli::delivery::client_message_id);
             let client = client(profile_arg).await?;
-            let value = client
-                .send(chat.as_deref(), team.as_deref(), channel.as_deref(), &body)
-                .await?;
+            let value = if let Some(message) = reply_to {
+                client
+                    .reply_with_quote(
+                        chat.as_deref()
+                            .expect("clap requires --chat with --reply-to"),
+                        &message,
+                        &body,
+                        reply_id.as_deref(),
+                    )
+                    .await?
+            } else {
+                client
+                    .send(chat.as_deref(), team.as_deref(), channel.as_deref(), &body)
+                    .await?
+            };
             out.value(&value, || {
                 if value["source"] == "desktop" {
                     format!(
@@ -1796,12 +1826,12 @@ fn capabilities(out: Output) -> Result<(), AppError> {
         "backends":schema::backend_capabilities(),
         "notes":["Normal sign-in uses only user-consentable delegated permissions.","Reading channel messages requires `teams auth login --channel-history` and admin consent for ChannelMessage.Read.All.","Calls require bot/application APIs and are outside this user client."]
     });
-    out.value(&value, || "Graph (default)\n  Work/school delegated sign-in; teams, channels, people search, chats, global chat-message search; create one-to-one chats; send as yourself; TUI\n\nDesktop (experimental, macOS/Windows/WSL; browser client on macOS/Linux/WSL2)\n  Endpoint diagnostics. Personal and work/school accounts support chats and chat messages from the running Teams client's local cache, bounded global chat-message search, people search, and one-to-one chat creation and plain-text sending for profiles created with `--allow-send`; the TUI uses the same backend. The browser client uses a dedicated profile, with visible sign-in and headless operation.\n\nNot supported\n  Desktop teams, channels, replies and attachments; personal accounts through Graph; calls or screen sharing; private Teams protocols; tenant administration\n\nRun `teams schema` for the machine contract.".into())
+    out.value(&value, || "Graph (default)\n  Work/school delegated sign-in; teams, channels, people search, chats, global chat-message search; create one-to-one chats; send as yourself; TUI\n\nDesktop (experimental, macOS/Windows/WSL; browser client on macOS/Linux/WSL2)\n  Endpoint diagnostics. Personal and work/school accounts support chats and chat messages from the running Teams client's local cache, bounded global chat-message search, people search, and one-to-one chat creation, plain-text sending and native quoted replies for profiles created with `--allow-send`; the TUI uses the same backend. The browser client uses a dedicated profile, with visible sign-in and headless operation.\n\nNot supported\n  Desktop teams, channels, channel replies and attachments; quoted replies on rendered-row browser profiles; personal accounts through Graph; calls or screen sharing; private Teams protocols; tenant administration\n\nRun `teams schema` for the machine contract.".into())
 }
 
 /// Desktop sends act through the user's own Teams window, so each one is confirmed at the
 /// terminal unless `--yes` was given.
-fn confirm_desktop_send(chat: &str, body: &str) -> Result<(), AppError> {
+fn confirm_desktop_send(chat: &str, body: &str, reply_to: Option<&str>) -> Result<(), AppError> {
     let first = body.trim().lines().next().unwrap_or_default();
     let preview: String = first.chars().take(60).collect();
     let more = if preview.len() < body.trim().len() {
@@ -1809,7 +1839,11 @@ fn confirm_desktop_send(chat: &str, body: &str) -> Result<(), AppError> {
     } else {
         ""
     };
-    eprint!("Send to {chat} as you in Teams:\n  {preview}{more}\nSend? [y/N] ");
+    let operation = reply_to.map_or_else(
+        || "Send".to_string(),
+        |id| format!("Reply with quote to message {id}"),
+    );
+    eprint!("{operation} in chat {chat} as you in Teams:\n  {preview}{more}\nSend? [y/N] ");
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -2047,8 +2081,11 @@ fn chat_port_command(
             let mut result=chat_port::page(&selected,Some(&chat),page.limit,page.cursor.as_deref())?;
             render_conversation(&mut result,&page,out,render::messages)
         }
-        Command::Messages{command:MessagesCommand::Send{chat:Some(chat),team:None,channel:None,body}}=>{
+        Command::Messages{command:MessagesCommand::Send{chat:Some(chat),team:None,channel:None,body,reply_to}}=>{
             selected.1.require_writable()?;
+            if reply_to.is_some() {
+                return Err(AppError::Unsupported("Quoted replies are unavailable through the dedicated-browser chat port.".into()));
+            }
             let value=chat_port::reply(&selected,&chat,&read_body(&body)?)?;
             out.value(&value,||"Teams confirmed the message in the selected conversation.".into())
         }

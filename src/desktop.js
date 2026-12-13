@@ -23,6 +23,13 @@ async (p, select) => {
   // Work identities match Graph's object IDs. Personal/Skype MRIs keep their namespace.
   const uid = m => typeof m === 'string' ? m.replace(/^.*\//, '').replace(/^8:orgid:/, '') : '';
   const system = t => /^(ThreadActivity|Event|Control)\//.test(t || '');
+  const quoted = m => {
+    const metadata = ((m.computed && m.computed.quotedMessages) || m.quotedMessages || [])[0];
+    if (metadata && typeof metadata.messageId === 'string') return metadata.messageId;
+    const tag = String(m.content || '').match(/<blockquote\b[^>]*>/i)?.[0] || '';
+    if (!/\bitemtype=["']http:\/\/schema.skype.com\/Reply["']/i.test(tag)) return null;
+    return tag.match(/\bitemid=["']([^"']+)["']/i)?.[1] || null;
+  };
   const page = rows => {
     rows.sort((a, b) => b.t - a.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const c = p.after;
@@ -274,6 +281,7 @@ async (p, select) => {
       rows.push({ t: time(m.originalArrivalTime), id: m.id, value: {
         id: m.id, createdDateTime: iso(m.originalArrivalTime),
         clientMessageId: typeof m.clientMessageId === 'string' ? m.clientMessageId : null,
+        quotedMessageId: quoted(m),
         status: typeof m.status === 'string' ? m.status : null,
         from: { user: { id: uid(m.creator), displayName: m.imDisplayName || null } },
         body: { contentType: /^RichText/.test(m.messageType) ? 'html' : 'text', content: m.content || '' },

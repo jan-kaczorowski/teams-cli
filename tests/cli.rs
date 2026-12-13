@@ -264,6 +264,41 @@ fn schema_validates_against_the_official_clispec_v03_schema() {
 }
 
 #[test]
+fn reply_to_is_limited_to_chat_messages() {
+    for args in [
+        vec![
+            "messages",
+            "send",
+            "--team",
+            "team",
+            "--channel",
+            "channel",
+            "--reply-to",
+            "1",
+            "--body",
+            "hi",
+        ],
+        vec!["messages", "send", "--reply-to", "1", "--body", "hi"],
+    ] {
+        let output = Command::cargo_bin("teams")
+            .unwrap()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
+    }
+    let output = Command::cargo_bin("teams")
+        .unwrap()
+        .args(["schema", "--command", "messages send"])
+        .output()
+        .unwrap();
+    let schema: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let args = schema["commands"][0]["args"].as_array().unwrap();
+    assert!(args.iter().any(|arg| arg["name"] == "--reply-to"));
+}
+
+#[test]
 fn schema_can_select_one_command() {
     Command::cargo_bin("teams")
         .unwrap()

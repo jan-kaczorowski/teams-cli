@@ -56,6 +56,7 @@ pub fn reconcile(chat: &str, id: &str, messages: &[Value]) -> Value {
     json!({"chatId":chat,"clientMessageId":id,"found":found.is_some(),
         "id":found.and_then(|m| m["id"].as_str()),
         "status":found.and_then(|m|m["status"].as_str()),
+        "quotedMessageId":found.and_then(|m|m["quotedMessageId"].as_str()),
         "delivery_state":found.map(State::from_message).unwrap_or(State::Unknown),
         "source":"desktop_cache","scope":"newest_50_cached_messages","retryable":false})
 }

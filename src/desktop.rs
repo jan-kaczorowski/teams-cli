@@ -605,12 +605,36 @@ impl DesktopClient {
 
     /// Uses one preallocated correlation ID. This is not an idempotency/retry key.
     pub async fn send_with_id(&self, chat: &str, body: &str, id: &str) -> Result<Value, AppError> {
+        self.send_inner(chat, body, id, None).await
+    }
+
+    pub async fn reply_with_quote(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+        id: &str,
+    ) -> Result<Value, AppError> {
+        crate::graph::validate_reply_target(chat, message)?;
+        self.send_inner(chat, body, id, Some(message)).await
+    }
+
+    async fn send_inner(
+        &self,
+        chat: &str,
+        body: &str,
+        id: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Value, AppError> {
         let mut request = send_request(self.port, chat, body)?;
         if !crate::delivery::valid_client_message_id(id) {
             return Err(AppError::InvalidInput("invalid client message ID".into()));
         }
         request["client_message_id"] = json!(id);
         request["account_type"] = json!(self.account);
+        if let Some(reply_to) = reply_to {
+            request["reply_to"] = json!(reply_to);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.kind.is_browser() {
             self.require_browser_lease().await?;
@@ -642,7 +666,12 @@ impl DesktopClient {
     }
 
     /// Checks only the newest 50 cached messages; absence is not proof of failure.
-    pub async fn delivery(&self, chat: &str, id: &str) -> Result<Value, AppError> {
+    pub async fn delivery(
+        &self,
+        chat: &str,
+        id: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Value, AppError> {
         check_chat(chat)?;
         if !crate::delivery::valid_client_message_id(id) {
             return Err(AppError::InvalidInput(
@@ -650,7 +679,12 @@ impl DesktopClient {
             ));
         }
         let page = self.messages(chat, 50, None).await?;
-        Ok(crate::delivery::reconcile(chat, id, &page.items))
+        let mut result = crate::delivery::reconcile(chat, id, &page.items);
+        if let Some(reply_to) = reply_to {
+            crate::graph::validate_reply_target(chat, reply_to)?;
+            result["quote_matches"] = json!(result["quotedMessageId"].as_str() == Some(reply_to));
+        }
+        Ok(result)
     }
 
     /// Whether the Teams window that sends messages is reachable; sends nothing.
@@ -792,7 +826,7 @@ pub fn check_chat(chat: &str) -> Result<(), AppError> {
 }
 
 /// Plain text Teams accepts as one message.
-fn valid_body(body: &str) -> bool {
+pub(crate) fn valid_body(body: &str) -> bool {
     !body.trim().is_empty() && body.chars().count() <= MAX_BODY && !body.contains('\0')
 }
 
@@ -834,6 +868,16 @@ fn refused(reply: &Value) -> Result<(), AppError> {
 fn send_error(code: &str) -> AppError {
     match code {
         "not_found" => AppError::NotFound("chat not found in the Teams desktop cache".into()),
+        "target_not_found" => AppError::NotFound(
+            "the selected message was not found as a quotable message in this chat".into(),
+        ),
+        "target_ambiguous" => AppError::Desktop(
+            "Conflicting cached copies of the selected message prevent a safe quoted reply".into(),
+        ),
+        "target_unavailable" => AppError::Desktop(
+            "The selected message could not be revalidated in the Teams cache; nothing was sent"
+                .into(),
+        ),
         "account_ambiguous" => account_selection_error(),
         "cache_ambiguous" => cached_accounts_error(),
         "unconfirmed" => AppError::Unconfirmed(
@@ -899,6 +943,7 @@ fn sent_message(reply: &Value, chat: &str) -> Result<Value, AppError> {
         "createdDateTime": created,
         "webUrl": null,
         "clientMessageId": label("clientMessageId"),
+        "quotedMessageId": label("quotedMessageId"),
         "status": label("status"),
         "source": "desktop",
     });
@@ -1352,8 +1397,8 @@ mod tests {
         assert_eq!(
             scripts,
             [
-                "5da9767241e5",
-                "baa0bc29c44b",
+                "73382092f7c7",
+                "faffd8b7b98d",
                 "7d2b70751d6a",
                 "a29e305b13a4"
             ]

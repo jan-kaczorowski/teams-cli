@@ -17,9 +17,17 @@ use std::{
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Chats,
-    Open { chat: String },
-    History { chat: String },
-    Send { chat: String, body: String },
+    Open {
+        chat: String,
+    },
+    History {
+        chat: String,
+    },
+    Send {
+        chat: String,
+        body: String,
+        reply_to: Option<String>,
+    },
     Close,
 }
 
@@ -159,8 +167,14 @@ impl ChatSession {
             Request::History { chat } if self.selected.as_ref() == Some(&chat) => {
                 self.browser.view(&json!({"op":"history","chat":chat}))?
             }
-            Request::Send { chat, body } if self.selected.as_ref() == Some(&chat) => {
-                if self.visible
+            Request::Send {
+                chat,
+                body,
+                reply_to,
+            } if self.selected.as_ref() == Some(&chat) => {
+                if reply_to.is_some() {
+                    json!({"error":"unsupported"})
+                } else if self.visible
                     || current.require_writable().is_err()
                     || self.profile.require_writable().is_err()
                 {
@@ -259,6 +273,9 @@ fn checked(reply: Value) -> Result<Value, AppError> {
             "Sending is disabled for this profile.".into(),
         )),
         Some("invalid_input") => Err(AppError::InvalidInput("Invalid plain-text message.".into())),
+        Some("unsupported") => Err(AppError::Unsupported(
+            "Quoted replies are unavailable on this rendered-row browser profile.".into(),
+        )),
         Some(reason) => Err(AppError::Desktop(format!(
             "Teams could not complete the request ({reason})."
         ))),
@@ -340,6 +357,7 @@ pub async fn send(selected: (String, Profile), chat: &str, body: &str) -> Result
     let reply = session.perform(Request::Send {
         chat: chat.into(),
         body: body.into(),
+        reply_to: None,
     })?;
     let reply = checked(reply)?;
     if reply["chatId"].as_str() != Some(chat)

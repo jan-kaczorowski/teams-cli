@@ -307,6 +307,9 @@ pub enum MessagesCommand {
         /// Plain-text message body; use '-' to read stdin
         #[arg(long)]
         body: String,
+        /// Quote an earlier message in this chat
+        #[arg(long, requires = "chat", conflicts_with_all = ["team", "channel"])]
+        reply_to: Option<String>,
     },
 }
 

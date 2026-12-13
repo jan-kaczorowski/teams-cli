@@ -415,7 +415,70 @@ test('a confirmed send runs once and preserves literal plain text by escaping HT
   assert.equal(f.mutations.length, 1);
   assert.equal(f.mutations[0].variables.convId, chat);
   assert.equal(f.mutations[0].variables.message.content, '<p>Use &amp;amp; literally<br>&lt;tag&gt;</p>');
+  const operation = f.mutations[0].mutation.definitions[0];
+  const selection = operation.selectionSet.selections[0].selectionSet.selections;
+  assert.ok(!selection.some(field => field.name.value === 'quotedMessages'));
   assert.deepEqual(f.opened, [name('conversation-manager', 'account-a')]);
+});
+
+test('a quoted send uses native quote metadata and preserves Unicode and ASCII emoticons', async () => {
+  const f = fixture({ mutate: options => Promise.resolve({ data: { sendMessage: {
+    id: '1700000000001', status: 'Sent', quotedMessages: [{
+      messageId: message.id, sender: message.creator, time: message.originalArrivalTime,
+    }],
+  } } }) });
+  const result = await f.send({ replyTo: message.id, content: 'On it 🙂 <3' });
+  assert.equal(result.id, '1700000000001');
+  assert.equal(result.quotedMessageId, message.id);
+  assert.equal(f.mutations.length, 1);
+  const sent = f.mutations[0].variables.message;
+  assert.equal(sent.computed.quotedMessages.length, 1);
+  assert.equal(sent.computed.quotedMessages[0].messageId, message.id);
+  assert.equal(sent.computed.quotedMessages[0].sender, message.creator);
+  assert.equal(sent.computed.quotedMessages[0].time, message.originalArrivalTime);
+  assert.ok(sent.content.startsWith(`<blockquote itemscope="" itemtype="http://schema.skype.com/Reply" itemid="${message.id}">`));
+  assert.ok(sent.content.includes('<strong itemprop="mri" itemid="8:orgid:sender">Unknown sender</strong>'));
+  assert.ok(sent.content.includes('<p itemprop="preview">Use &amp; literally</p>'));
+  assert.ok(sent.content.endsWith('<p>On it 🙂 &lt;3</p>'));
+  const operation = f.mutations[0].mutation.definitions[0];
+  const selection = operation.selectionSet.selections[0].selectionSet.selections;
+  assert.ok(selection.some(field => field.name.value === 'quotedMessages'));
+});
+
+test('quoted sends reject missing or conflicting targets before mutation', async () => {
+  for (const options of [
+    [{}, 'target_not_found'],
+    [{ older: [['nl-nl', [{ chat, messageMap: { conflict: { ...message, content: 'Different' } } }]]] }, 'target_ambiguous'],
+  ]) {
+    const f = fixture(options[0]);
+    assert.equal((await f.send({ replyTo: options[1] === 'target_not_found' ? 'absent' : message.id })).error, options[1]);
+    assert.deepEqual(f.mutations, []);
+  }
+});
+
+test('deleted, cross-chat and cross-account targets never reach mutation', async () => {
+  const deleted = fixture();
+  deleted.databases.set(name('replychain-manager', 'account-a'), [
+    { chat, messageMap: { a: { ...message, deletionInfo: { showMessageAsDeleted: true } } } },
+  ]);
+  assert.equal((await deleted.send({ replyTo: message.id })).error, 'target_not_found');
+  assert.deepEqual(deleted.mutations, []);
+
+  const crossChat = fixture({ stores: {
+    replychains: [{ chat: '19:other@thread.v2', messageMap: { a: message } }],
+  } });
+  assert.equal((await crossChat.send({ replyTo: message.id })).error, 'target_not_found');
+  assert.deepEqual(crossChat.mutations, []);
+
+  const crossAccount = fixture({ foreignOnly: true });
+  assert.equal((await crossAccount.send({ replyTo: message.id })).error, 'target_not_found');
+  assert.deepEqual(crossAccount.mutations, []);
+});
+
+test('an ordinary-message receipt for a quote is unconfirmed and never retried', async () => {
+  const f = fixture();
+  assert.equal((await f.send({ replyTo: message.id })).error, 'unconfirmed');
+  assert.equal(f.mutations.length, 1);
 });
 
 test('URLs are sent as Teams links, leaving trailing punctuation and other text escaped', async () => {
@@ -457,6 +520,21 @@ test('message projection preserves exact send correlation and raw delivery statu
   const result = await f.read();
   assert.equal(result.items[0].clientMessageId, '100000000000000001');
   assert.equal(result.items[0].status, 'Queued');
+});
+
+test('message projection exposes quote identity for delivery reconciliation', async () => {
+  const f = fixture();
+  f.databases.set(name('replychain-manager', 'account-a'), [{ chat, messageMap: {
+    a: { ...message, clientMessageId: '100000000000001', status: 'Queued',
+      computed: { quotedMessages: [{ messageId: '1690000000000', sender: message.creator, time: 1690000000000 }] } },
+  } }]);
+  const result = await f.read();
+  assert.equal(result.items[0].quotedMessageId, '1690000000000');
+
+  f.databases.set(name('replychain-manager', 'account-a'), [{ chat, messageMap: {
+    a: { ...message, content: '<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1690000000000"><p itemprop="preview">Earlier</p></blockquote><p>Reply</p>' },
+  } }]);
+  assert.equal((await f.read()).items[0].quotedMessageId, '1690000000000');
 });
 
 // The UI-free runtime must use its retained client, with the cache-miss fallback,

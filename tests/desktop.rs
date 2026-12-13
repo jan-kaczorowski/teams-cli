@@ -321,6 +321,36 @@ fn desktop_sends_are_refused_before_reading_stdin() {
 }
 
 #[test]
+fn rendered_row_profiles_reject_quoted_replies_before_stdin_or_browser_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("teams");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("config.toml"),
+        "[profiles.default]\nbackend='desktop'\ndesktop_client='on_demand'\ndesktop_account='personal'\nread_only=false\nallow_send=true\n",
+    )
+    .unwrap();
+    let output = cli(&temp)
+        .args([
+            "--yes",
+            "messages",
+            "send",
+            "--chat",
+            CHAT,
+            "--reply-to",
+            "1700000000000",
+            "--body",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "unsupported");
+}
+
+#[test]
 fn desktop_sending_is_an_explicit_init_opt_in() {
     let temp = tempfile::tempdir().unwrap();
     let output = cli(&temp)
