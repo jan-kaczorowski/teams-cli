@@ -5,7 +5,7 @@
 //! says what the keys do. Reads run in the background so the keyboard never
 //! waits on the network, results are cached per chat, and every screen stays
 //! legible without colour (`NO_COLOR`).
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -28,7 +28,8 @@ use ratatui::widgets::{
     Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 use serde_json::{Value, json};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::backend::TeamsBackend;
 use crate::config;
@@ -137,8 +138,8 @@ pub fn run(source: Source) -> Result<TuiExit, AppError> {
 /// Drafts stay in memory while the CLI steps out of the inbox to reauthenticate.
 #[derive(Default)]
 pub struct InboxState {
-    drafts: HashMap<String, String>,
-    pending_sends: HashMap<String, String>,
+    drafts: HashMap<String, Draft>,
+    pending_sends: HashMap<String, PendingSend>,
 }
 
 pub fn run_with_watch(
@@ -252,6 +253,7 @@ enum Outcome {
     Messages {
         chat: String,
         older: bool,
+        current_generation: Option<u64>,
         result: Result<Page, AppError>,
     },
     Search {
@@ -346,6 +348,7 @@ enum Overlay {
     Help,
     Filter,
     Search,
+    ConfirmQuit { chats: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -397,6 +400,29 @@ enum Stage {
     Unconfirmed,
     Checking,
     ConfirmResend,
+    ConfirmDiscard,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Draft {
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct PendingSend {
+    id: Option<String>,
+}
+
+struct CurrentMessage {
+    chat: String,
+    message: String,
+    pending_older: Option<u64>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NavigationDirection {
+    Newer,
+    Older,
 }
 
 /// A draft for one chat; `cursor` is a byte offset into `text`.
@@ -411,6 +437,86 @@ impl Compose {
     fn insert(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        let mut boundaries =
+            unicode_segmentation::GraphemeCursor::new(self.cursor, self.text.len(), true);
+        if boundaries.is_boundary(&self.text, 0) == Ok(false)
+            && let Ok(Some(end)) = boundaries.next_boundary(&self.text, 0)
+        {
+            self.cursor = end;
+        }
+    }
+
+    fn backspace(&mut self) {
+        if let Some((start, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
+            self.text.replace_range(start..self.cursor, "");
+            self.cursor = start;
+        }
+    }
+
+    fn delete(&mut self) {
+        if let Some(grapheme) = self.text[self.cursor..].graphemes(true).next() {
+            let end = self.cursor + grapheme.len();
+            self.text.replace_range(self.cursor..end, "");
+        }
+    }
+
+    fn delete_previous_word(&mut self) {
+        let line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let mut start = self.cursor;
+        while let Some((index, grapheme)) = self.text[line_start..start]
+            .grapheme_indices(true)
+            .next_back()
+        {
+            if grapheme.chars().all(char::is_whitespace) {
+                start = line_start + index;
+            } else {
+                break;
+            }
+        }
+        while let Some((index, grapheme)) = self.text[line_start..start]
+            .grapheme_indices(true)
+            .next_back()
+        {
+            if grapheme.chars().all(char::is_whitespace) {
+                break;
+            }
+            start = line_start + index;
+        }
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    fn delete_to_line_start(&mut self) {
+        let start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    fn delete_to_line_end(&mut self) {
+        let end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |index| self.cursor + index);
+        self.text.replace_range(self.cursor..end, "");
+    }
+
+    fn left(&mut self) {
+        if let Some((start, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
+            self.cursor = start;
+        }
+    }
+
+    fn right(&mut self) {
+        if let Some(grapheme) = self.text[self.cursor..].graphemes(true).next() {
+            self.cursor += grapheme.len();
+        }
+    }
+
+    fn into_draft(self) -> Draft {
+        Draft { text: self.text }
     }
 }
 
@@ -463,11 +569,20 @@ struct App {
     thread_height: usize,
     /// Conversation lines above the viewport when scrolled to the newest.
     thread_overflow: usize,
+    current_message: Option<CurrentMessage>,
+    current_generation: u64,
+    current_direction: Option<NavigationDirection>,
+    current_ensure_visible: bool,
+    current_viewport: Option<(u16, u16)>,
     /// Where the last frame drew the ledger rows and the conversation pane, for the mouse.
     ledger_area: Option<Rect>,
     thread_area: Option<Rect>,
     search_area: Option<Rect>,
     overlay: Option<Overlay>,
+    quit_return_overlay: Option<Overlay>,
+    help_scroll: usize,
+    help_max_scroll: usize,
+    help_viewport: usize,
     search: Option<Search>,
     search_generation: u64,
     message_highlight: Option<String>,
@@ -475,9 +590,9 @@ struct App {
     frame: usize,
     compose: Option<Compose>,
     /// Closed, unsent drafts per chat; kept in memory only.
-    drafts: HashMap<String, String>,
-    /// Correlation IDs for possibly-sent drafts; kept across closing the composer.
-    pending_sends: HashMap<String, String>,
+    drafts: HashMap<String, Draft>,
+    /// Possibly-sent drafts, with desktop correlation IDs when available.
+    pending_sends: HashMap<String, PendingSend>,
     /// Set by `r` so its result is announced; quiet reloads say nothing.
     refreshing: bool,
     fetching_chats: bool,
@@ -491,7 +606,8 @@ struct App {
 impl App {
     fn preserve_drafts(&mut self, saved: &mut InboxState) {
         if let Some(compose) = self.compose.take() {
-            self.drafts.insert(compose.chat, compose.text);
+            let chat = compose.chat.clone();
+            self.drafts.insert(chat, compose.into_draft());
         }
         saved.drafts = std::mem::take(&mut self.drafts);
         saved.pending_sends = std::mem::take(&mut self.pending_sends);
@@ -504,7 +620,8 @@ impl App {
         }
         if matches!(error, AppError::Auth(_)) {
             if let Some(compose) = self.compose.take() {
-                self.drafts.insert(compose.chat, compose.text);
+                let chat = compose.chat.clone();
+                self.drafts.insert(chat, compose.into_draft());
             }
             self.search_generation = self.search_generation.wrapping_add(1);
             self.search = None;
@@ -550,10 +667,19 @@ impl App {
             scroll: 0,
             thread_height: 10,
             thread_overflow: 0,
+            current_message: None,
+            current_generation: 0,
+            current_direction: None,
+            current_ensure_visible: false,
+            current_viewport: None,
             ledger_area: None,
             thread_area: None,
             search_area: None,
             overlay: None,
+            quit_return_overlay: None,
+            help_scroll: 0,
+            help_max_scroll: 0,
+            help_viewport: 1,
             search: None,
             search_generation: 0,
             message_highlight: None,
@@ -798,6 +924,14 @@ impl App {
                 None
             }
         };
+        let current_generation = if older {
+            self.current_message
+                .as_ref()
+                .filter(|current| current.chat == chat)
+                .and_then(|current| current.pending_older)
+        } else {
+            None
+        };
         match self.backend() {
             Some(backend) => {
                 let sender = self.outcomes.0.clone();
@@ -808,6 +942,7 @@ impl App {
                     let _ = sender.send(Outcome::Messages {
                         chat,
                         older,
+                        current_generation,
                         result,
                     });
                 });
@@ -817,6 +952,7 @@ impl App {
                 self.apply(Outcome::Messages {
                     chat,
                     older,
+                    current_generation,
                     result,
                 });
             }
@@ -974,9 +1110,16 @@ impl App {
             Outcome::Messages {
                 chat,
                 older,
+                current_generation,
                 result,
             } => {
                 let opened = self.selected_row().is_some_and(|row| row.id == chat);
+                let previous_order = self
+                    .reply_blocks(&chat)
+                    .into_iter()
+                    .filter(|block| block.selectable)
+                    .filter_map(|block| block.id)
+                    .collect::<Vec<_>>();
                 let Some(thread) = self.threads.get_mut(&chat) else {
                     return;
                 };
@@ -1034,6 +1177,7 @@ impl App {
                     }
                     Err(error) => thread.load = Load::failed(&error),
                 }
+                self.reconcile_current_message(&chat, older, current_generation, &previous_order);
             }
             Outcome::Me(Ok(me)) => {
                 self.account = me["displayName"].as_str().map(String::from);
@@ -1045,7 +1189,12 @@ impl App {
             // The header simply stays without a name; chats still load.
             Outcome::Me(Err(_)) => {}
             Outcome::Delivery { chat, id, result } => {
-                if self.pending_sends.get(&chat) != Some(&id) {
+                if self
+                    .pending_sends
+                    .get(&chat)
+                    .and_then(|pending| pending.id.as_deref())
+                    != Some(id.as_str())
+                {
                     return;
                 }
                 match result {
@@ -1190,6 +1339,7 @@ impl App {
             self.selected_at = Some(Instant::now());
             self.scroll = 0;
             self.message_highlight = None;
+            self.clear_current_message();
         }
         if index + 3 >= self.visible.len() && self.filter.is_empty() {
             self.load_chats(true);
@@ -1198,6 +1348,14 @@ impl App {
 
     fn open_selected(&mut self) {
         self.selected_at = None;
+        if let Some(id) = self.selected_row().map(|row| row.id.clone())
+            && self
+                .current_message
+                .as_ref()
+                .is_none_or(|current| current.chat != id)
+        {
+            self.initialize_current_message(&id);
+        }
         // A chat that failed while prefetched gets one fresh attempt when opened.
         if let Some(id) = self.selected_row().map(|row| row.id.clone())
             && self
@@ -1343,6 +1501,269 @@ impl App {
         }
     }
 
+    fn reply_blocks(&self, chat: &str) -> Vec<render::MessageBlock> {
+        self.threads
+            .get(chat)
+            .map(|thread| {
+                render::conversation_blocks(&thread.items, &self.view(), self.viewer.as_deref())
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear_current_message(&mut self) {
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_message = None;
+        self.current_direction = None;
+        self.current_ensure_visible = false;
+        self.current_viewport = None;
+    }
+
+    fn initialize_current_message(&mut self, chat: &str) {
+        if !self.selected_row().is_some_and(|row| row.id == chat) {
+            return;
+        }
+        let newest = self
+            .reply_blocks(chat)
+            .into_iter()
+            .rev()
+            .find(|block| block.selectable)
+            .and_then(|block| block.id);
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_message = newest.map(|message| CurrentMessage {
+            chat: chat.to_owned(),
+            message,
+            pending_older: None,
+        });
+        self.current_direction = None;
+        self.current_ensure_visible = false;
+        self.scroll = 0;
+    }
+
+    fn set_current_message(
+        &mut self,
+        chat: String,
+        message: String,
+        direction: NavigationDirection,
+    ) {
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_message = Some(CurrentMessage {
+            chat,
+            message,
+            pending_older: None,
+        });
+        self.current_direction = Some(direction);
+        self.current_ensure_visible = true;
+    }
+
+    fn move_current_message(&mut self, newer: bool) {
+        let Some(current) = self.current_message.as_ref() else {
+            if let Some(chat) = self.selected_row().map(|row| row.id.clone()) {
+                self.initialize_current_message(&chat);
+            }
+            return;
+        };
+        if current.pending_older.is_some() {
+            return;
+        }
+        let chat = current.chat.clone();
+        let message = current.message.clone();
+        let blocks = self.reply_blocks(&chat);
+        let Some(position) = blocks
+            .iter()
+            .position(|block| block.selectable && block.id.as_deref() == Some(message.as_str()))
+        else {
+            self.initialize_current_message(&chat);
+            return;
+        };
+        let next = if newer {
+            ((position + 1)..blocks.len()).find(|&index| blocks[index].selectable)
+        } else {
+            (0..position).rev().find(|&index| blocks[index].selectable)
+        }
+        .and_then(|index| blocks[index].id.clone());
+        if let Some(next) = next {
+            self.set_current_message(
+                chat,
+                next,
+                if newer {
+                    NavigationDirection::Newer
+                } else {
+                    NavigationDirection::Older
+                },
+            );
+            return;
+        }
+        if newer {
+            return;
+        }
+        match self.threads.get(&chat) {
+            Some(thread) if thread.loading_older => {}
+            Some(thread) if thread.cursor.is_some() => {
+                self.current_generation = self.current_generation.wrapping_add(1);
+                let generation = self.current_generation;
+                if let Some(current) = self.current_message.as_mut() {
+                    current.pending_older = Some(generation);
+                }
+                self.load_messages(chat, true);
+            }
+            _ => self.notice = Notice::new(Tone::Quiet, "No older messages to load."),
+        }
+    }
+
+    fn jump_current_endpoint(&mut self, newest: bool) {
+        let Some(chat) = self.selected_row().map(|row| row.id.clone()) else {
+            return;
+        };
+        let blocks = self.reply_blocks(&chat);
+        let target = if newest {
+            blocks.iter().rev().find(|block| block.selectable)
+        } else {
+            blocks.iter().find(|block| block.selectable)
+        }
+        .and_then(|block| block.id.clone());
+        if let Some(target) = target {
+            self.set_current_message(
+                chat,
+                target,
+                if newest {
+                    NavigationDirection::Newer
+                } else {
+                    NavigationDirection::Older
+                },
+            );
+        }
+        self.scroll = if newest { 0 } else { usize::MAX };
+    }
+
+    fn reconcile_current_message(
+        &mut self,
+        chat: &str,
+        older: bool,
+        generation: Option<u64>,
+        previous_order: &[String],
+    ) {
+        if self.current_message.is_none() {
+            self.initialize_current_message(chat);
+            return;
+        }
+        if self
+            .current_message
+            .as_ref()
+            .is_none_or(|current| current.chat != chat)
+        {
+            return;
+        }
+        let selected = self
+            .current_message
+            .as_ref()
+            .map(|current| current.message.clone())
+            .unwrap_or_default();
+        let pending = self
+            .current_message
+            .as_ref()
+            .and_then(|current| current.pending_older);
+        let transition = older && generation.is_some() && pending == generation;
+        let blocks = self.reply_blocks(chat);
+        if let Some(position) = blocks
+            .iter()
+            .position(|block| block.selectable && block.id.as_deref() == Some(selected.as_str()))
+        {
+            if transition {
+                let next = (0..position)
+                    .rev()
+                    .find(|&index| blocks[index].selectable)
+                    .and_then(|index| blocks[index].id.clone());
+                if let Some(next) = next {
+                    self.set_current_message(chat.to_owned(), next, NavigationDirection::Older);
+                } else if let Some(current) = self.current_message.as_mut() {
+                    current.pending_older = None;
+                }
+            }
+            return;
+        }
+        let loaded: HashSet<&str> = blocks
+            .iter()
+            .filter(|block| block.selectable)
+            .filter_map(|block| block.id.as_deref())
+            .collect();
+        let old_position = previous_order.iter().position(|id| id == &selected);
+        let fallback = old_position.and_then(|position| {
+            ((position + 1)..previous_order.len())
+                .find(|&index| loaded.contains(previous_order[index].as_str()))
+                .or_else(|| {
+                    (0..position)
+                        .rev()
+                        .find(|&index| loaded.contains(previous_order[index].as_str()))
+                })
+                .map(|index| previous_order[index].clone())
+        });
+        let fallback = fallback.or_else(|| {
+            blocks
+                .iter()
+                .rev()
+                .find(|block| block.selectable)
+                .and_then(|block| block.id.clone())
+        });
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_message = fallback.map(|message| CurrentMessage {
+            chat: chat.to_owned(),
+            message,
+            pending_older: None,
+        });
+        self.current_direction = None;
+        self.current_ensure_visible = true;
+    }
+
+    fn unsent_chat_count(&self) -> usize {
+        let mut chats: HashSet<&str> = self.pending_sends.keys().map(String::as_str).collect();
+        chats.extend(
+            self.drafts
+                .iter()
+                .filter(|(_, draft)| !draft.text.trim().is_empty())
+                .map(|(chat, _)| chat.as_str()),
+        );
+        if let Some(compose) = self
+            .compose
+            .as_ref()
+            .filter(|compose| !compose.text.trim().is_empty())
+        {
+            chats.insert(&compose.chat);
+        }
+        chats.len()
+    }
+
+    fn request_quit(&mut self) -> Action {
+        let chats = self.unsent_chat_count();
+        if chats == 0 {
+            Action::Quit
+        } else {
+            self.quit_return_overlay = self.overlay.replace(Overlay::ConfirmQuit { chats });
+            Action::None
+        }
+    }
+
+    fn close_compose(&mut self) {
+        let Some(compose) = self.compose.take() else {
+            return;
+        };
+        let chat = compose.chat.clone();
+        let has_draft = !compose.text.trim().is_empty();
+        let pending = self.pending_sends.contains_key(&chat);
+        if has_draft {
+            self.drafts.insert(chat, compose.into_draft());
+        }
+        self.notice = Notice::new(
+            Tone::Quiet,
+            if pending {
+                "Possibly-sent draft kept; c reopens delivery checks."
+            } else if has_draft {
+                "Draft kept; c continues it."
+            } else {
+                "Composer closed."
+            },
+        );
+    }
+
     fn open_compose(&mut self) {
         let Some(chat) = self.selected_row().map(|row| row.id.clone()) else {
             return;
@@ -1358,18 +1779,18 @@ impl App {
             );
             return;
         }
-        let text = self.drafts.remove(&chat).unwrap_or_default();
+        let draft = self.drafts.remove(&chat).unwrap_or_default();
+        let pending = self.pending_sends.contains_key(&chat);
         self.focus = Focus::Thread;
-        let stage = if self.pending_sends.contains_key(&chat) {
-            Stage::Unconfirmed
-        } else {
-            Stage::Editing
-        };
         self.compose = Some(Compose {
             chat,
-            cursor: text.len(),
-            text,
-            stage,
+            cursor: draft.text.len(),
+            text: draft.text,
+            stage: if pending {
+                Stage::Unconfirmed
+            } else {
+                Stage::Editing
+            },
         });
     }
 
@@ -1381,6 +1802,16 @@ impl App {
         };
         match compose.stage {
             Stage::Sending | Stage::Checking => {}
+            Stage::ConfirmDiscard => {
+                if key.code == KeyCode::Char('y') {
+                    let compose = self.compose.take().expect("composer is open");
+                    self.drafts.remove(&compose.chat);
+                    self.notice = Notice::new(Tone::Quiet, "Draft discarded.");
+                } else {
+                    compose.stage = Stage::Editing;
+                    self.notice = Notice::new(Tone::Quiet, "Discard cancelled; draft kept.");
+                }
+            }
             Stage::ConfirmResend => {
                 if key.code == KeyCode::Char('y') {
                     self.send();
@@ -1403,16 +1834,25 @@ impl App {
                 }
                 KeyCode::Esc => {
                     let compose = self.compose.take().expect("composer is open");
-                    self.drafts.insert(compose.chat, compose.text);
+                    let chat = compose.chat.clone();
+                    self.drafts.insert(chat, compose.into_draft());
                     self.notice = Notice::new(
                         Tone::Quiet,
                         "Possibly-sent draft kept; c reopens delivery checks.",
                     );
                 }
                 _ => {
+                    let has_correlation = self
+                        .pending_sends
+                        .get(&compose.chat)
+                        .is_some_and(|pending| pending.id.is_some());
                     self.notice = Notice::new(
                         Tone::Error,
-                        "Possibly sent: r checks delivery; s explicitly resends; esc keeps the draft.",
+                        if has_correlation {
+                            "Possibly sent: r checks delivery; s explicitly resends; esc keeps the draft."
+                        } else {
+                            "Possibly sent: inspect the conversation; s explicitly resends; esc keeps the draft."
+                        },
                     );
                 }
             },
@@ -1420,10 +1860,24 @@ impl App {
                 KeyCode::Esc => {
                     let compose = self.compose.take().expect("composer is open");
                     if !compose.text.trim().is_empty() {
-                        self.drafts.insert(compose.chat, compose.text);
+                        let chat = compose.chat.clone();
+                        self.drafts.insert(chat, compose.into_draft());
                         self.notice = Notice::new(Tone::Quiet, "Draft kept; c continues it.");
                     }
                 }
+                KeyCode::Char('x') if control => {
+                    compose.stage = Stage::ConfirmDiscard;
+                    self.notice = Notice::new(
+                        Tone::Error,
+                        "Discard this draft? Press y to discard; any other key cancels.",
+                    );
+                }
+                KeyCode::Char('w') if control => compose.delete_previous_word(),
+                KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
+                    compose.delete_previous_word();
+                }
+                KeyCode::Char('u') if control => compose.delete_to_line_start(),
+                KeyCode::Char('k') if control => compose.delete_to_line_end(),
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => compose.insert('\n'),
                 KeyCode::Char('j') if control => compose.insert('\n'),
                 KeyCode::Enter => {
@@ -1439,25 +1893,10 @@ impl App {
                         self.send();
                     }
                 }
-                KeyCode::Backspace => {
-                    if let Some(c) = compose.text[..compose.cursor].chars().next_back() {
-                        compose.cursor -= c.len_utf8();
-                        compose.text.remove(compose.cursor);
-                    }
-                }
-                KeyCode::Delete if compose.cursor < compose.text.len() => {
-                    compose.text.remove(compose.cursor);
-                }
-                KeyCode::Left => {
-                    if let Some(c) = compose.text[..compose.cursor].chars().next_back() {
-                        compose.cursor -= c.len_utf8();
-                    }
-                }
-                KeyCode::Right => {
-                    if let Some(c) = compose.text[compose.cursor..].chars().next() {
-                        compose.cursor += c.len_utf8();
-                    }
-                }
+                KeyCode::Backspace => compose.backspace(),
+                KeyCode::Delete if compose.cursor < compose.text.len() => compose.delete(),
+                KeyCode::Left => compose.left(),
+                KeyCode::Right => compose.right(),
                 KeyCode::Home => compose.cursor = 0,
                 KeyCode::End => compose.cursor = compose.text.len(),
                 KeyCode::Char(c) if !control && c != '\0' => compose.insert(c),
@@ -1500,8 +1939,9 @@ impl App {
         };
         compose.stage = Stage::Sending;
         let (chat, text) = (compose.chat.clone(), compose.text.clone());
-        let id = crate::delivery::client_message_id();
-        self.pending_sends.insert(chat.clone(), id.clone());
+        let id = Some(crate::delivery::client_message_id());
+        self.pending_sends
+            .insert(chat.clone(), PendingSend { id: id.clone() });
         self.notice = Notice::new(Tone::Quiet, "Sending…");
         match &self.source {
             Source::Live {
@@ -1512,7 +1952,13 @@ impl App {
                 tokio::spawn(async move {
                     let result = async {
                         config::load(Some(&profile))?.1.require_writable()?;
-                        backend.send_with_id(&chat, &text, &id).await
+                        backend
+                            .send_with_id(
+                                &chat,
+                                &text,
+                                id.as_deref().expect("ordinary sends have a correlation ID"),
+                            )
+                            .await
                     }
                     .await;
                     let _ = sender.send(Outcome::Sent { chat, result });
@@ -1542,7 +1988,11 @@ impl App {
             return;
         };
         let chat = compose.chat.clone();
-        let Some(id) = self.pending_sends.get(&chat).cloned() else {
+        let Some(id) = self
+            .pending_sends
+            .get(&chat)
+            .and_then(|pending| pending.id.clone())
+        else {
             self.notice = Notice::new(
                 Tone::Error,
                 "No correlation ID is available; inspect the chat before explicitly resending.",
@@ -1563,8 +2013,12 @@ impl App {
                 .get(&chat)
                 .map(|t| t.items.as_slice())
                 .unwrap_or_default();
-            let result = Ok(crate::delivery::reconcile(&chat, &id, messages));
-            self.apply(Outcome::Delivery { chat, id, result });
+            let result = crate::delivery::reconcile(&chat, &id, messages);
+            self.apply(Outcome::Delivery {
+                chat,
+                id,
+                result: Ok(result),
+            });
         }
     }
 
@@ -1882,19 +2336,31 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(self.overlay, Some(Overlay::ConfirmQuit { .. })) {
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                return Action::Quit;
+            }
+            self.overlay = self.quit_return_overlay.take();
+            self.notice = Notice::new(Tone::Quiet, "Quit cancelled; drafts kept.");
+            return Action::None;
+        }
         if control && key.code == KeyCode::Char('c') {
-            return Action::Quit;
+            if self.compose.is_some() {
+                self.close_compose();
+                return Action::None;
+            }
+            return self.request_quit();
         }
         if self.startup_auth_error.is_some() {
             return match key.code {
                 KeyCode::Enter | KeyCode::Char('a') => Action::Authenticate,
-                KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+                KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
                 _ => Action::None,
             };
         }
         if let Some(restart) = self.debugging_restart {
             match (restart, key.code) {
-                (_, KeyCode::Char('q')) => return Action::Quit,
+                (_, KeyCode::Char('q')) => return self.request_quit(),
                 (DebuggingRestart::Offered, KeyCode::Enter) => {
                     self.debugging_restart = Some(DebuggingRestart::Confirming);
                 }
@@ -1903,14 +2369,14 @@ impl App {
                     self.debugging_restart = Some(DebuggingRestart::Offered);
                 }
                 (DebuggingRestart::Offered, KeyCode::Char('r')) => self.load_chats(false),
-                (DebuggingRestart::Offered, KeyCode::Esc) => return Action::Quit,
+                (DebuggingRestart::Offered, KeyCode::Esc) => return self.request_quit(),
                 _ => {}
             }
             return Action::None;
         }
         if let Some(stage) = self.flag_cleanup.as_ref().map(|cleanup| cleanup.stage) {
             match (stage, key.code) {
-                (_, KeyCode::Char('q')) => return Action::Quit,
+                (_, KeyCode::Char('q')) => return self.request_quit(),
                 (Cleanup::Offered, KeyCode::Enter) => {
                     if let Some(cleanup) = &mut self.flag_cleanup {
                         cleanup.stage = Cleanup::Confirming;
@@ -1923,7 +2389,7 @@ impl App {
                     }
                 }
                 (Cleanup::Offered | Cleanup::Done, KeyCode::Char('r')) => self.load_chats(false),
-                (Cleanup::Offered | Cleanup::Done, KeyCode::Esc) => return Action::Quit,
+                (Cleanup::Offered | Cleanup::Done, KeyCode::Esc) => return self.request_quit(),
                 _ => {}
             }
             return Action::None;
@@ -1934,11 +2400,29 @@ impl App {
         }
         match self.overlay {
             Some(Overlay::Help) => {
-                if matches!(
-                    key.code,
-                    KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter
-                ) {
-                    self.overlay = None;
+                match key.code {
+                    KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter => {
+                        self.overlay = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.help_scroll =
+                            self.help_scroll.saturating_add(1).min(self.help_max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(self.help_viewport);
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll = self
+                            .help_scroll
+                            .saturating_add(self.help_viewport)
+                            .min(self.help_max_scroll);
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+                    KeyCode::End | KeyCode::Char('G') => self.help_scroll = usize::MAX,
+                    _ => {}
                 }
                 return Action::None;
             }
@@ -1968,13 +2452,18 @@ impl App {
                 }
                 return Action::None;
             }
+            Some(Overlay::ConfirmQuit { .. }) => unreachable!("quit confirmation is handled first"),
             None => {}
         }
         let half = (self.thread_height / 2).max(1);
         let in_thread = self.focus == Focus::Thread;
         match key.code {
-            KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
+            KeyCode::Char('q') => return self.request_quit(),
+            KeyCode::Char('?') => {
+                self.overlay = Some(Overlay::Help);
+                self.help_scroll = 0;
+                self.help_max_scroll = 0;
+            }
             KeyCode::Char('/') => {
                 self.focus = Focus::Chats;
                 self.overlay = Some(Overlay::Filter);
@@ -2010,18 +2499,16 @@ impl App {
             KeyCode::Char('u') if control => self.scroll += half,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(half),
             KeyCode::PageUp => self.scroll += half,
-            KeyCode::Down | KeyCode::Char('j') if in_thread => {
-                self.scroll = self.scroll.saturating_sub(1)
-            }
-            KeyCode::Up | KeyCode::Char('k') if in_thread => self.scroll += 1,
+            KeyCode::Down | KeyCode::Char('j') if in_thread => self.move_current_message(true),
+            KeyCode::Up | KeyCode::Char('k') if in_thread => self.move_current_message(false),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.select(self.list.selected().map_or(0, |i| i + 1))
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.select(self.list.selected().unwrap_or(0).saturating_sub(1))
             }
-            KeyCode::Home | KeyCode::Char('g') if in_thread => self.scroll = usize::MAX,
-            KeyCode::End | KeyCode::Char('G') if in_thread => self.scroll = 0,
+            KeyCode::Home | KeyCode::Char('g') if in_thread => self.jump_current_endpoint(false),
+            KeyCode::End | KeyCode::Char('G') if in_thread => self.jump_current_endpoint(true),
             KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX),
             KeyCode::Char('o') => self.load_older(true),
@@ -2269,6 +2756,65 @@ impl App {
         if self.overlay == Some(Overlay::Help) {
             self.draw_help(frame);
         }
+        self.draw_confirmation(frame);
+    }
+
+    fn draw_confirmation(&self, frame: &mut ratatui::Frame<'_>) {
+        let theme = self.theme;
+        let (title, lines) = if let Some(Overlay::ConfirmQuit { chats }) = self.overlay {
+            (
+                " QUIT WITH UNSENT WORK? ",
+                vec![
+                    Line::styled(
+                        format!(
+                            "Unsent drafts or pending sends affect {chats} {}.",
+                            if chats == 1 { "chat" } else { "chats" }
+                        ),
+                        theme.body(),
+                    ),
+                    Line::styled(
+                        "Memory-only drafts will be lost; pending sends remain uncertain.",
+                        theme.error(),
+                    ),
+                    Line::raw(""),
+                    Line::styled("y quits · Esc, n, or any other key cancels", theme.muted()),
+                ],
+            )
+        } else if self
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.stage == Stage::ConfirmDiscard)
+        {
+            (
+                " DISCARD DRAFT? ",
+                vec![
+                    Line::styled("Discard this draft and its reply target?", theme.body()),
+                    Line::styled("This cannot be undone.", theme.error()),
+                    Line::raw(""),
+                    Line::styled(
+                        "y discards · Esc, n, or any other key cancels",
+                        theme.muted(),
+                    ),
+                ],
+            )
+        } else {
+            return;
+        };
+        let area = centered(frame.area(), 64, 10);
+        let block = Block::default()
+            .title(title)
+            .title_style(theme.title())
+            .borders(Borders::ALL)
+            .border_style(theme.active_rule())
+            .padding(Padding::horizontal(1))
+            .style(theme.canvas());
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            area,
+        );
     }
 
     fn spinner(&self) -> &'static str {
@@ -2358,8 +2904,13 @@ impl App {
         };
         let [heading, body] =
             Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
+        let focus = match search.mode {
+            SearchMode::Query => "QUERY",
+            SearchMode::Results => "RESULTS",
+        };
         let mut title = vec![
             Span::styled(" SEARCH CHAT MESSAGES ", theme.column_header()),
+            Span::styled(format!("· {focus}  "), theme.muted()),
             Span::styled(format!("{} matches", search.items.len()), theme.muted()),
         ];
         if search.partial {
@@ -2530,10 +3081,11 @@ impl App {
         frame.render_widget(block, area);
         let [heading, list_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        let marker = if active { "▶" } else { " " };
         let label = if self.filter.is_empty() {
-            " RECENT".to_string()
+            format!("{marker} RECENT")
         } else {
-            format!(" MATCHING “{}”", self.filter)
+            format!("{marker} MATCHING “{}”", self.filter)
         };
         let count = format!("{} ", self.visible.len());
         let gap = usize::from(heading.width).saturating_sub(label.width() + count.width());
@@ -2629,9 +3181,15 @@ impl App {
             meta.push(Span::styled("G", theme.key()));
             meta.push(Span::styled(" newest", theme.muted()));
         }
+        let marker = if self.focus == Focus::Thread {
+            "▶"
+        } else {
+            " "
+        };
+        let title = render::truncate(&format!("{marker} {}", row.title), width);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::styled(render::truncate(&row.title, width), theme.detail_title()),
+                Line::styled(title, theme.detail_title()),
                 Line::from(meta),
             ])
             .block(Block::default().borders(Borders::BOTTOM).border_style(
@@ -2652,9 +3210,15 @@ impl App {
             let (rows, (line, column)) =
                 layout_draft(&compose.text, compose.cursor, usize::from(body.width));
             let shown = rows.len().min(COMPOSE_ROWS);
-            let [conversation, editor] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(shown as u16 + 1)])
-                    .areas(body);
+            let start = (line + 1).saturating_sub(COMPOSE_ROWS);
+            let above = start;
+            let below = rows.len().saturating_sub(start + shown);
+            let overflow_rows = u16::from(above > 0 || below > 0);
+            let [conversation, editor] = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(shown as u16 + 1 + overflow_rows),
+            ])
+            .areas(body);
             body = conversation;
             let title = match compose.stage {
                 Stage::Editing => " MESSAGE ",
@@ -2662,6 +3226,7 @@ impl App {
                 Stage::Unconfirmed => " POSSIBLY SENT ",
                 Stage::Checking => " CHECKING DELIVERY ",
                 Stage::ConfirmResend => " RESEND? ",
+                Stage::ConfirmDiscard => " DISCARD DRAFT? ",
             };
             let block = Block::default()
                 .borders(Borders::TOP)
@@ -2669,7 +3234,23 @@ impl App {
                 .title(Span::styled(title, theme.column_header()));
             let inner = block.inner(editor);
             frame.render_widget(block, editor);
-            let start = (line + 1).saturating_sub(COMPOSE_ROWS);
+            let inner = if overflow_rows > 0 {
+                let [overflow_area, text_area] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+                let overflow = match (above > 0, below > 0) {
+                    (true, true) => format!("↑ {above} more  ↓ {below} more"),
+                    (true, false) => format!("↑ {above} more"),
+                    (false, true) => format!("↓ {below} more"),
+                    (false, false) => unreachable!(),
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::styled(overflow, theme.muted())),
+                    overflow_area,
+                );
+                text_area
+            } else {
+                inner
+            };
             let lines: Vec<Line> = if compose.text.is_empty() {
                 vec![Line::styled("Write a message…", theme.muted())]
             } else {
@@ -2720,20 +3301,21 @@ impl App {
             }
             Load::Ready => {}
         }
-        let mut entries = render::conversation(&thread.items, &self.view(), self.viewer.as_deref());
+        let mut blocks =
+            render::conversation_blocks(&thread.items, &self.view(), self.viewer.as_deref());
         // The chat list can carry a latest message whose history was never read.
         let mut missing = false;
-        if entries.is_empty()
+        if blocks.is_empty()
             && thread.cursor.is_none()
             && let Some(chat) = self.chats.iter().find(|chat| chat["id"] == id.as_str())
             && chat["lastMessagePreview"].is_object()
         {
-            entries = render::conversation(
+            blocks = render::conversation_blocks(
                 std::slice::from_ref(&chat["lastMessagePreview"]),
                 &self.view(),
                 self.viewer.as_deref(),
             );
-            missing = !entries.is_empty();
+            missing = !blocks.is_empty();
         }
         let mut lines = Vec::new();
         if thread.loading_older {
@@ -2759,20 +3341,55 @@ impl App {
             for note in render::wrap(self.missing_history_note(), usize::from(body.width)) {
                 lines.push(Line::styled(note, theme.muted()).centered());
             }
-        } else if entries.is_empty() {
+        } else if blocks.is_empty() {
             lines.push(Line::raw(""));
             lines.push(Line::styled("No messages in this chat yet.", theme.muted()).centered());
         }
-        lines.extend(conversation_lines(
-            &entries,
+        let current_selected = self
+            .current_message
+            .as_ref()
+            .filter(|current| current.chat == id)
+            .map(|current| current.message.clone());
+        let selected = current_selected.clone();
+        let mut layout = conversation_block_lines(
+            &blocks,
             usize::from(body.width),
             theme,
             self.message_highlight.as_deref(),
-        ));
+            selected.as_deref(),
+        );
+        let offset = lines.len();
+        for range in layout.ranges.values_mut() {
+            range.start += offset;
+            range.end += offset;
+        }
+        lines.extend(layout.lines);
         let height = usize::from(body.height);
         let overflow = lines.len().saturating_sub(height);
         self.thread_overflow = overflow;
         self.scroll = self.scroll.min(overflow);
+        let viewport = (body.width, body.height);
+        if self.current_viewport != Some(viewport) {
+            if current_selected.is_some() {
+                self.current_ensure_visible = true;
+            }
+            self.current_viewport = Some(viewport);
+        }
+        if let Some(range) = selected.as_deref().and_then(|id| layout.ranges.get(id)) {
+            let shown_start = overflow - self.scroll;
+            let shown_end = shown_start + height;
+            let visible = range.start >= shown_start && range.end <= shown_end;
+            if self.current_ensure_visible && !visible {
+                let desired_start = match self.current_direction {
+                    Some(NavigationDirection::Older) => range.start,
+                    Some(NavigationDirection::Newer) => range.end.saturating_sub(height),
+                    None if range.start < shown_start || range.len() > height => range.start,
+                    None => range.end.saturating_sub(height),
+                };
+                self.scroll = overflow - desired_start.min(overflow);
+            }
+            self.current_ensure_visible = false;
+        }
         let start = overflow - self.scroll;
         let mut shown: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
         // Short conversations sit at the bottom, next to where new messages arrive.
@@ -2883,32 +3500,61 @@ impl App {
                 Cleanup::Running => vec![("q", "quit", 0)],
                 Cleanup::Done => vec![("r", "retry", 0), ("q", "quit", 0)],
             }
+        } else if matches!(self.overlay, Some(Overlay::ConfirmQuit { .. })) {
+            vec![("y", "quit", 0), ("esc/n/other", "cancel", 0)]
         } else if let Some(compose) = &self.compose {
             match compose.stage {
-                Stage::Editing => vec![
-                    ("enter", "send", 0),
-                    ("ctrl-j", "new line", 1),
-                    ("esc", "close, keep draft", 0),
-                ],
-                Stage::Sending | Stage::Checking => vec![("ctrl-c", "quit", 1)],
-                Stage::Unconfirmed => vec![
-                    ("r", "check", 0),
-                    ("s", "resend…", 0),
-                    ("esc", "keep draft", 1),
-                ],
+                Stage::Editing => {
+                    vec![
+                        ("enter", "send", 0),
+                        ("ctrl-j", "new line", 1),
+                        ("ctrl-x", "discard…", 1),
+                        ("esc", "close, keep draft", 0),
+                    ]
+                }
+                Stage::Sending | Stage::Checking => vec![("ctrl-c", "close, keep draft", 1)],
+                Stage::Unconfirmed => {
+                    let mut hints = Vec::new();
+                    if self
+                        .pending_sends
+                        .get(&compose.chat)
+                        .is_some_and(|pending| pending.id.is_some())
+                    {
+                        hints.push(("r", "check", 0));
+                    }
+                    hints.extend([("s", "resend…", 0), ("esc", "keep draft", 1)]);
+                    hints
+                }
                 Stage::ConfirmResend => vec![("y", "send second copy", 0), ("esc", "cancel", 0)],
+                Stage::ConfirmDiscard => {
+                    vec![("y", "discard draft", 0), ("esc/n/other", "cancel", 0)]
+                }
             }
+        } else if self.overlay == Some(Overlay::Help) {
+            vec![
+                ("j/k", "scroll", 0),
+                ("pgup/pgdn", "page", 1),
+                ("g/G", "top/bottom", 2),
+                ("esc/?/q/enter", "close", 0),
+            ]
         } else if self.overlay == Some(Overlay::Search) {
             match self.search.as_ref().map(|search| search.mode) {
-                Some(SearchMode::Query) => vec![
-                    ("enter", "search now", 0),
-                    ("tab", "results", 2),
-                    ("esc", "close", 0),
-                ],
+                Some(SearchMode::Query) => {
+                    let mut hints = vec![("enter", "search now", 0), ("esc", "close", 0)];
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| !search.items.is_empty())
+                    {
+                        hints.insert(1, ("tab", "results", 0));
+                    }
+                    hints
+                }
                 Some(SearchMode::Results) => vec![
                     ("enter", "open chat", 0),
+                    ("tab", "edit query", 0),
                     ("j/k", "move", 1),
-                    ("type", "edit query", 1),
+                    ("type", "edit query", 2),
                     ("esc", "close", 0),
                 ],
                 None => vec![("esc", "close", 0)],
@@ -2923,7 +3569,7 @@ impl App {
             ]
         } else if self.focus == Focus::Thread {
             vec![
-                ("↑↓", "scroll", 1),
+                ("↑↓", "messages", 1),
                 ("pgup/pgdn", "page", 2),
                 ("o", "older", 1),
                 ("s", "search", 1),
@@ -2978,12 +3624,12 @@ impl App {
         Line::from(spans)
     }
 
-    fn draw_help(&self, frame: &mut ratatui::Frame<'_>) {
+    fn draw_help(&mut self, frame: &mut ratatui::Frame<'_>) {
         let theme = self.theme;
         let rows = [
             (
                 "↑ / k, ↓ / j",
-                "Move through chats or search results, or scroll a conversation",
+                "Move through chats or search results, or select whole conversation entries",
             ),
             ("enter / → / l", "Read the selected chat"),
             ("esc / ← / h", "Back to the chat list"),
@@ -3006,9 +3652,25 @@ impl App {
                 "Search chat messages live; j/k navigate; Enter opens a chat",
             ),
             ("c", "Write a message in the open chat"),
+            (
+                "ctrl-w / alt-bs",
+                "Delete the previous word and adjacent whitespace on this line",
+            ),
+            (
+                "ctrl-u / ctrl-k",
+                "Delete to the start / end of the current composer line",
+            ),
+            ("ctrl-x", "Discard the draft after confirmation"),
+            (
+                "ctrl-c",
+                "Close the composer and keep its draft; outside, request quit",
+            ),
             ("r", "Refresh now; chats also refresh on their own"),
             ("enter / a", "Sign in when the session needs attention"),
-            ("q / ctrl-c", "Return to the shell"),
+            (
+                "q / ctrl-c",
+                "Quit, with confirmation when unsent work exists",
+            ),
         ];
         let mut lines = vec![
             Line::styled(
@@ -3026,27 +3688,40 @@ impl App {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             if self.can_send() {
-                "Enter sends · Ctrl-J adds a line · Esc keeps your draft."
+                "Enter sends · Ctrl-J adds a line · Esc or Ctrl-C keeps your draft · Ctrl-X discards after confirmation."
             } else {
                 "Read-only: nothing here sends, edits or marks messages as read."
             },
             theme.success(),
         ));
-        let height = lines.len() as u16 + 2;
+        let content_width = frame.area().width.min(70).saturating_sub(4);
+        let content_lines = wrapped_line_count(&lines, content_width);
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let height = u16::try_from(content_lines)
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
         let area = centered(frame.area(), 70, height);
+        let block = Block::default()
+            .title_style(theme.title())
+            .borders(Borders::ALL)
+            .border_style(theme.active_rule())
+            .padding(Padding::horizontal(1))
+            .style(theme.canvas());
+        let inner = block.inner(area);
+        self.help_max_scroll = content_lines.saturating_sub(usize::from(inner.height));
+        self.help_viewport = usize::from(inner.height).max(1);
+        self.help_scroll = self.help_scroll.min(self.help_max_scroll);
+        let first = if content_lines == 0 {
+            0
+        } else {
+            self.help_scroll + 1
+        };
+        let last = (self.help_scroll + usize::from(inner.height)).min(content_lines);
+        let block = block
+            .title(format!(" KEYBOARD MAP · {first}–{last}/{content_lines} "))
+            .title_bottom(" J/K SCROLL · ESC/?/Q/ENTER CLOSE ");
         frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" KEYBOARD MAP  ·  ? OR ESC TO CLOSE ")
-                    .title_style(theme.title())
-                    .borders(Borders::ALL)
-                    .border_style(theme.active_rule())
-                    .padding(Padding::horizontal(1))
-                    .style(theme.canvas()),
-            ),
-            area,
-        );
+        frame.render_widget(text.scroll((self.help_scroll as u16, 0)).block(block), area);
     }
 }
 
@@ -3197,8 +3872,8 @@ fn layout_draft(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize
     let mut rows = vec![String::new()];
     let mut column = 0;
     let mut at = None;
-    for (i, c) in text.char_indices() {
-        if c == '\n' {
+    for (i, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" {
             if i == cursor {
                 at = Some((rows.len() - 1, column));
             }
@@ -3206,15 +3881,15 @@ fn layout_draft(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize
             column = 0;
             continue;
         }
-        let w = c.width().unwrap_or(0);
-        if column + w > width {
+        let w = grapheme.width();
+        if column > 0 && column + w > width {
             rows.push(String::new());
             column = 0;
         }
         if i == cursor {
             at = Some((rows.len() - 1, column));
         }
-        rows.last_mut().expect("never empty").push(c);
+        rows.last_mut().expect("never empty").push_str(grapheme);
         column += w;
     }
     let at = at.unwrap_or((rows.len() - 1, column));
@@ -3247,15 +3922,62 @@ fn merge_newest(
     (items, cursor)
 }
 
+struct ConversationLayout {
+    lines: Vec<Line<'static>>,
+    ranges: HashMap<String, std::ops::Range<usize>>,
+}
+
+fn conversation_block_lines(
+    blocks: &[render::MessageBlock],
+    width: usize,
+    theme: Theme,
+    highlight: Option<&str>,
+    selected: Option<&str>,
+) -> ConversationLayout {
+    let mut lines = Vec::new();
+    let mut ranges = HashMap::new();
+    for block in blocks {
+        let start = lines.len();
+        let is_selected = block.id.as_deref() == selected && block.selectable;
+        append_conversation_entries(
+            &block.entries,
+            width,
+            theme,
+            highlight,
+            is_selected,
+            &mut lines,
+        );
+        if block.selectable
+            && let Some(id) = &block.id
+        {
+            ranges.insert(id.clone(), start..lines.len());
+        }
+    }
+    ConversationLayout { lines, ranges }
+}
+
 /// Lays a conversation out for a pane: centred day rules, coloured senders,
 /// indented and wrapped bodies, quotes dimmed.
+#[cfg(test)]
 fn conversation_lines(
     entries: &[Entry],
     width: usize,
     theme: Theme,
     highlight: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines = Vec::new();
+    append_conversation_entries(entries, width, theme, highlight, false, &mut lines);
+    lines
+}
+
+fn append_conversation_entries(
+    entries: &[Entry],
+    width: usize,
+    theme: Theme,
+    highlight: Option<&str>,
+    selected: bool,
+    lines: &mut Vec<Line<'static>>,
+) {
     let mut after_day = false;
     for entry in entries {
         match entry {
@@ -3281,16 +4003,31 @@ fn conversation_lines(
                     lines.push(Line::raw(""));
                 }
                 after_day = false;
-                let mut spans = vec![Span::styled(
+                let mut spans = Vec::new();
+                if selected {
+                    spans.push(Span::styled("▌ ", theme.accent()));
+                }
+                spans.push(Span::styled(
                     render::truncate(name, width.saturating_sub(8)),
                     theme.sender(name, *own),
-                )];
+                ));
                 if let Some(time) = time {
                     spans.push(Span::styled(format!("  {time}"), theme.muted()));
                 }
-                lines.push(Line::from(spans));
+                let line = Line::from(spans);
+                lines.push(if selected {
+                    line.style(theme.message_selection())
+                } else {
+                    line
+                });
             }
-            Entry::Text(text) if text.is_empty() => lines.push(Line::raw("")),
+            Entry::Text(text) if text.is_empty() => {
+                lines.push(if selected {
+                    Line::styled("▌ ", theme.message_selection())
+                } else {
+                    Line::raw("")
+                });
+            }
             Entry::Text(text) => {
                 let style = if text.starts_with('>') {
                     theme.quote()
@@ -3301,20 +4038,27 @@ fn conversation_lines(
                     render::wrap(text, width.saturating_sub(2))
                         .into_iter()
                         .map(|line| {
-                            let mut spans = vec![Span::raw("  ")];
+                            let mut spans = vec![Span::styled(
+                                if selected { "▌ " } else { "  " },
+                                if selected { theme.accent() } else { style },
+                            )];
                             spans.extend(styled_search_spans(
                                 &line,
                                 highlight.unwrap_or_default(),
                                 style,
                                 theme.search_match(),
                             ));
-                            Line::from(spans)
+                            let line = Line::from(spans);
+                            if selected {
+                                line.style(theme.message_selection())
+                            } else {
+                                line
+                            }
                         }),
                 );
             }
         }
     }
-    lines
 }
 
 fn failure_copy(theme: Theme, message: &str, auth: bool) -> (&'static str, Vec<Line<'static>>) {
@@ -3379,6 +4123,77 @@ fn state_panel(
             ),
         panel,
     );
+}
+
+fn wrapped_line_count(lines: &[Line], width: u16) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let limit = usize::from(width);
+    lines
+        .iter()
+        .map(|line| {
+            let mut wrapped = 0;
+            let mut line_width = 0;
+            let mut line_empty = true;
+            let mut word_width = 0;
+            let mut word_empty = true;
+            let mut whitespace_width = 0;
+            let mut whitespace = VecDeque::new();
+            let mut non_whitespace_previous = false;
+            for grapheme in line
+                .spans
+                .iter()
+                .flat_map(|span| span.content.graphemes(true))
+            {
+                let is_whitespace = grapheme.chars().all(char::is_whitespace);
+                let symbol_width = grapheme.width();
+                if symbol_width > limit {
+                    continue;
+                }
+                let word_found = non_whitespace_previous && is_whitespace;
+                let untrimmed_overflow =
+                    line_empty && word_width + whitespace_width + symbol_width > limit;
+                if word_found || untrimmed_overflow {
+                    line_empty &= word_empty && whitespace.is_empty();
+                    line_width += whitespace_width + word_width;
+                    whitespace.clear();
+                    whitespace_width = 0;
+                    word_width = 0;
+                    word_empty = true;
+                }
+                let line_full = line_width >= limit;
+                let pending_word_overflow =
+                    symbol_width > 0 && line_width + whitespace_width + word_width >= limit;
+                if line_full || pending_word_overflow {
+                    let mut remaining = limit.saturating_sub(line_width);
+                    wrapped += 1;
+                    line_width = 0;
+                    line_empty = true;
+                    while whitespace.front().is_some_and(|width| *width <= remaining) {
+                        let width = whitespace.pop_front().unwrap();
+                        whitespace_width -= width;
+                        remaining -= width;
+                    }
+                    if is_whitespace && whitespace.is_empty() {
+                        continue;
+                    }
+                }
+                if is_whitespace {
+                    whitespace_width += symbol_width;
+                    whitespace.push_back(symbol_width);
+                } else {
+                    word_width += symbol_width;
+                    word_empty = false;
+                }
+                non_whitespace_previous = !is_whitespace;
+            }
+            if !line_empty || !word_empty || !whitespace.is_empty() {
+                wrapped += 1;
+            }
+            wrapped.max(1)
+        })
+        .sum()
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -3477,6 +4292,14 @@ impl Theme {
             Style::default().bg(Color::Rgb(30, 33, 60))
         } else {
             Style::default().add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn message_selection(self) -> Style {
+        if self.color {
+            self.selection()
+        } else {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         }
     }
 
@@ -4208,6 +5031,62 @@ mod tests {
     }
 
     #[test]
+    fn search_focus_switches_without_stealing_jk_from_the_query() {
+        let mut app = demo_app();
+        let draw = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(MIN_WIDTH, 24)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+
+        press(&mut app, KeyCode::Char('s'));
+        assert!(!draw(&mut app).contains("tab results"));
+        type_text(&mut app, "the");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search.as_ref().unwrap().items.len() > 1);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
+        let results = draw(&mut app);
+        assert!(results.contains("· RESULTS"), "{results}");
+        assert!(results.contains("tab edit query"), "{results}");
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        let query = draw(&mut app);
+        assert!(query.contains("· QUERY"), "{query}");
+        assert!(query.contains("tab results"), "{query}");
+        type_text(&mut app, "jira work link");
+        assert_eq!(app.search.as_ref().unwrap().query, "thejira work link");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Results);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(1));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(1));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkx");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        type_text(&mut app, "jk");
+        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxjk");
+        assert_eq!(app.search.as_ref().unwrap().list.selected(), Some(0));
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxj");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.search.as_ref().unwrap().query, "thejira work linkxjk");
+        assert_eq!(app.search.as_ref().unwrap().mode, SearchMode::Query);
+    }
+
+    #[test]
     fn global_search_opens_an_unloaded_chat_and_clears_the_ledger_filter() {
         let mut app = demo_app();
         press(&mut app, KeyCode::Char('/'));
@@ -4311,6 +5190,357 @@ mod tests {
         assert!(buffer_text(terminal.backend().buffer()).contains("KEYBOARD MAP"));
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::None));
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
+    }
+
+    #[test]
+    fn help_scrolls_wrapped_content_and_clamps_at_both_ends() {
+        let mut app = demo_app();
+        let draw = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(50, 26)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        press(&mut app, KeyCode::Char('?'));
+        let initial = draw(&mut app);
+        assert!(app.help_max_scroll > 0, "wrapped rows must scroll");
+        assert!(!initial.contains("Quit, with confirmation"), "{initial}");
+        assert!(initial.contains("J/K SCROLL"), "{initial}");
+        assert!(initial.contains("1–"), "{initial}");
+
+        let max = app.help_max_scroll;
+        for _ in 0..max * 2 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let bottom = draw(&mut app);
+        assert_eq!(app.help_scroll, max);
+        assert!(bottom.contains("Quit, with confirmation"), "{bottom}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.help_scroll, max, "scrolling stops at the bottom");
+        press(&mut app, KeyCode::End);
+        draw(&mut app);
+        assert_eq!(app.help_scroll, max, "End stays clamped after drawing");
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.help_scroll, max - 1);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.help_scroll, max - 2);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.help_scroll, 0);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.help_scroll, 0, "scrolling stops at the top");
+
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.help_scroll, app.help_viewport.min(max));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.help_scroll, 0);
+        press(&mut app, KeyCode::Char('G'));
+        assert!(draw(&mut app).contains("Quit, with confirmation"));
+        assert_eq!(app.help_scroll, max);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.help_scroll, 0);
+
+        press(&mut app, KeyCode::End);
+        draw(&mut app);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('?'));
+        draw(&mut app);
+        assert_eq!(app.help_scroll, 0, "reopening help resets its position");
+    }
+
+    #[test]
+    fn no_color_focus_markers_follow_enter_tab_and_esc() {
+        let mut app = demo_app();
+        let draw = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let chats_focused = draw(&mut app);
+        assert!(chats_focused.contains("▶ RECENT"), "{chats_focused}");
+        assert!(chats_focused.contains("  Launch room"), "{chats_focused}");
+        assert!(!chats_focused.contains("▶ Launch room"));
+
+        press(&mut app, KeyCode::Enter);
+        let thread_focused = draw(&mut app);
+        assert!(thread_focused.contains("  RECENT"), "{thread_focused}");
+        assert!(thread_focused.contains("▶ Launch room"), "{thread_focused}");
+
+        press(&mut app, KeyCode::Tab);
+        assert!(draw(&mut app).contains("▶ RECENT"));
+        press(&mut app, KeyCode::Enter);
+        assert!(draw(&mut app).contains("▶ Launch room"));
+        press(&mut app, KeyCode::Esc);
+        let chats_focused = draw(&mut app);
+        assert!(chats_focused.contains("▶ RECENT"), "{chats_focused}");
+        assert!(chats_focused.contains("  Launch room"), "{chats_focused}");
+    }
+
+    #[test]
+    fn channel_list_keeps_its_original_selection_marker_and_style() {
+        let mut app = demo_app();
+        let draw = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let mut reversed_marker = false;
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    let cell = &buffer[(x, y)];
+                    if cell.symbol() == "▌" {
+                        reversed_marker |= cell.modifier.contains(Modifier::REVERSED);
+                    }
+                }
+            }
+            (buffer_text(buffer), reversed_marker)
+        };
+        let (text, reversed) = draw(&mut app);
+        assert!(
+            text.lines()
+                .any(|line| line.contains('▌') && line.contains("Launch room")),
+            "{text}"
+        );
+        assert!(!text.contains('➤'), "{text}");
+        assert!(
+            !reversed,
+            "channel selection keeps its original NO_COLOR style"
+        );
+        press(&mut app, KeyCode::Down);
+        let (text, _) = draw(&mut app);
+        assert!(
+            text.lines()
+                .any(|line| line.contains('▌') && line.contains("Ari Chen")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn conversation_jk_moves_whole_entries_and_free_scroll_preserves_identity() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let marked = buffer_text(terminal.backend().buffer())
+            .lines()
+            .filter(|line| line.contains('▌'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in ["notes reviewed", "rollback tested", "status page drafted"] {
+            assert!(
+                marked.contains(text),
+                "whole multiline entry not revealed: {marked}"
+            );
+        }
+        let before = app.scroll;
+        press(&mut app, KeyCode::PageUp);
+        assert_ne!(app.scroll, before);
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/4")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+    }
+
+    #[test]
+    fn conversation_jk_reaches_every_message_entry_in_both_directions() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        let mut older = Vec::new();
+        for _ in 0..7 {
+            older.push(app.current_message.as_ref().unwrap().message.clone());
+            press(&mut app, KeyCode::Char('k'));
+        }
+        assert_eq!(
+            older,
+            (0..7)
+                .rev()
+                .map(|index| format!("19:launch@thread.v2/{index}"))
+                .collect::<Vec<_>>()
+        );
+        let mut newer = Vec::new();
+        for _ in 0..7 {
+            newer.push(app.current_message.as_ref().unwrap().message.clone());
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(
+            newer,
+            (0..7)
+                .map(|index| format!("19:launch@thread.v2/{index}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+    }
+
+    #[test]
+    fn endpoint_jumps_select_the_visible_endpoint_before_next_navigation() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/4")
+        );
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.scroll, 0);
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6"),
+            "j at the explicit newest endpoint is a no-op"
+        );
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/0")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/1")
+        );
+    }
+
+    #[test]
+    fn tall_message_is_one_entry_and_free_scroll_reads_inside_it() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        let chat = "19:launch@thread.v2";
+        let message = app
+            .threads
+            .get_mut(chat)
+            .unwrap()
+            .items
+            .iter_mut()
+            .find(|message| message["id"] == "19:launch@thread.v2/6")
+            .unwrap();
+        let content = (0..30)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("<br>");
+        message["body"]["content"] = json!(format!("<p>{content}</p>"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::PageUp);
+        assert!(app.scroll > 0);
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/5")
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/6")
+        );
+    }
+
+    #[test]
+    fn current_message_survives_refresh_and_advances_after_older_page() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('k'));
+        let selected = app.current_message.as_ref().unwrap().message.clone();
+        app.apply(Outcome::Messages {
+            chat: "19:launch@thread.v2".into(),
+            older: false,
+            current_generation: None,
+            result: Ok(demo_messages("19:launch@thread.v2", &app.now)),
+        });
+        assert_eq!(app.current_message.as_ref().unwrap().message, selected);
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('k'));
+        }
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/0")
+        );
+        let generation = app.current_generation;
+        app.current_message.as_mut().unwrap().pending_older = Some(generation);
+        let older = demo_message(
+            "19:launch@thread.v2",
+            99,
+            &app.now,
+            (10_000, "jon", "<p>Older context</p>"),
+        );
+        app.apply(Outcome::Messages {
+            chat: "19:launch@thread.v2".into(),
+            older: true,
+            current_generation: Some(generation),
+            result: Ok(demo_page(vec![older])),
+        });
+        assert_eq!(
+            app.current_message
+                .as_ref()
+                .map(|current| current.message.as_str()),
+            Some("19:launch@thread.v2/99")
+        );
     }
 
     fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
@@ -4459,15 +5689,20 @@ mod tests {
         assert!(!app.can_send());
         assert!(app.sign_in_needed());
         assert!(app.compose.is_none());
-        assert_eq!(app.drafts["synthetic-chat"], "Keep this draft");
+        assert_eq!(app.drafts["synthetic-chat"].text, "Keep this draft");
         assert!(matches!(
             press(&mut app, KeyCode::Char('a')),
             Action::Authenticate
         ));
-        assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
+        assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::None));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmQuit { chats: 1 })
+        ));
+        assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::Quit));
         app.send();
         assert!(app.pending_sends.is_empty());
-        assert_eq!(app.drafts["synthetic-chat"], "Keep this draft");
+        assert_eq!(app.drafts["synthetic-chat"].text, "Keep this draft");
         app.apply(Outcome::Chats {
             more: false,
             result: Ok(demo_chats(&app.now)),
@@ -4477,7 +5712,7 @@ mod tests {
         assert!(!app.notice.text.contains("Enter opens a chat"));
         let mut saved = InboxState::default();
         app.preserve_drafts(&mut saved);
-        assert_eq!(saved.drafts["synthetic-chat"], "Keep this draft");
+        assert_eq!(saved.drafts["synthetic-chat"].text, "Keep this draft");
     }
 
     #[test]
@@ -4536,6 +5771,125 @@ mod tests {
     }
 
     #[test]
+    fn quit_confirms_drafts_and_every_cancel_key_keeps_them() {
+        let mut app = demo_app();
+        assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
+
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "memory only");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.drafts["19:launch@thread.v2"].text, "memory only");
+        for cancel in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('x')] {
+            assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::None));
+            assert!(matches!(
+                app.overlay,
+                Some(Overlay::ConfirmQuit { chats: 1 })
+            ));
+            let text = frame_text(&mut app);
+            assert!(text.contains("QUIT WITH UNSENT WORK?"), "{text}");
+            assert!(text.contains("affect 1 chat"), "{text}");
+            assert!(text.contains("Memory-only drafts will be lost"), "{text}");
+            assert!(matches!(press(&mut app, cancel), Action::None));
+            assert!(app.overlay.is_none());
+            assert_eq!(app.drafts["19:launch@thread.v2"].text, "memory only");
+        }
+        press(&mut app, KeyCode::Char('q'));
+        assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::Quit));
+        assert_eq!(app.drafts["19:launch@thread.v2"].text, "memory only");
+    }
+
+    #[test]
+    fn quit_confirmation_counts_unique_chats_and_never_clears_pending_sends() {
+        let mut app = demo_app();
+        app.drafts.insert(
+            "blank".into(),
+            Draft {
+                text: " \n\t".into(),
+            },
+        );
+        app.drafts.insert(
+            "written".into(),
+            Draft {
+                text: "keep".into(),
+            },
+        );
+        for chat in ["written", "pending-only"] {
+            app.pending_sends.insert(
+                chat.into(),
+                PendingSend {
+                    id: Some("100000000000000001".into()),
+                },
+            );
+        }
+
+        press(&mut app, KeyCode::Char('q'));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmQuit { chats: 2 })
+        ));
+        let text = frame_text(&mut app);
+        assert!(text.contains("affect 2 chats"), "{text}");
+        assert!(text.contains("pending sends remain"), "{text}");
+        assert!(text.contains("uncertain"), "{text}");
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.pending_sends.len(), 2);
+        assert!(!app.drafts.contains_key("blank") || app.drafts["blank"].text.trim().is_empty());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::Quit));
+        assert_eq!(app.pending_sends.len(), 2);
+        assert!(app.drafts.contains_key("written"));
+    }
+
+    #[test]
+    fn ctrl_c_closes_any_composer_with_its_draft() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('c'));
+        app.paste("Keep 🙂");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.compose.is_none());
+        let draft = &app.drafts["19:launch@thread.v2"];
+        assert_eq!(draft.text, "Keep 🙂");
+
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmQuit { chats: 1 })
+        ));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay == Some(Overlay::Filter));
+        press(&mut app, KeyCode::Esc);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::ConfirmQuit { chats: 1 })
+        ));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        press(&mut app, KeyCode::Char('c'));
+        app.compose.as_mut().unwrap().stage = Stage::Unconfirmed;
+        app.pending_sends.insert(
+            "19:launch@thread.v2".into(),
+            PendingSend {
+                id: Some("100000000000000001".into()),
+            },
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.compose.is_none());
+        assert!(app.pending_sends.contains_key("19:launch@thread.v2"));
+
+        let mut blank = demo_app();
+        press(&mut blank, KeyCode::Char('c'));
+        blank.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(blank.compose.is_none() && blank.drafts.is_empty());
+        let action = blank.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::Quit));
+        assert!(blank.overlay.is_none());
+    }
+
+    #[test]
     fn enter_sends_the_draft_and_the_message_appears() {
         let mut app = demo_app();
         app.open_selected();
@@ -4579,6 +5933,141 @@ mod tests {
     }
 
     #[test]
+    fn composer_moves_and_deletes_whole_graphemes() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('c'));
+        app.paste("A👍🏽🇵🇱e\u{301}👨‍👩‍👧‍👦<3");
+        for expected in [
+            "A👍🏽🇵🇱e\u{301}👨‍👩‍👧‍👦<",
+            "A👍🏽🇵🇱e\u{301}👨‍👩‍👧‍👦",
+            "A👍🏽🇵🇱e\u{301}",
+            "A👍🏽🇵🇱",
+            "A👍🏽",
+            "A",
+            "",
+        ] {
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(app.compose.as_ref().unwrap().text, expected);
+        }
+        app.paste("🙂👍🏽B");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.compose.as_ref().unwrap().text, "🙂B");
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.compose.as_ref().unwrap().cursor, 0);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.compose.as_ref().unwrap().cursor, "🙂".len());
+        let (rows, _) = layout_draft("x👨‍👩‍👧‍👦y", 0, 2);
+        assert_eq!(rows, ["x", "👨‍👩‍👧‍👦", "y"]);
+    }
+
+    #[test]
+    fn composer_word_deletion_is_grapheme_safe_and_stays_on_the_line() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('c'));
+        app.paste("previous\none 👨‍👩‍👧‍👦👍🏽  ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.compose.as_ref().unwrap().text, "previous\none ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(compose.text, "previous\n");
+        assert_eq!(compose.cursor, compose.text.len());
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.compose.as_ref().unwrap().text, "previous\n");
+
+        let mut alt = demo_app();
+        press(&mut alt, KeyCode::Char('c'));
+        alt.paste("A e\u{301}🇵🇱 \t");
+        alt.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+        let compose = alt.compose.as_ref().unwrap();
+        assert_eq!(compose.text, "A ");
+        assert_eq!(compose.cursor, "A ".len());
+    }
+
+    #[test]
+    fn composer_line_deletion_preserves_unicode_and_newlines() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Char('c'));
+        let prefix = "first\nα👨‍👩‍👧‍👦e\u{301} keep ";
+        app.paste(&format!("{prefix}🇵🇱 tail\nlast"));
+        app.compose.as_mut().unwrap().cursor = prefix.len();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(compose.text, format!("{prefix}\nlast"));
+        assert_eq!(compose.cursor, prefix.len());
+        assert!(compose.text.is_char_boundary(compose.cursor));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(compose.text, "first\n\nlast");
+        assert_eq!(compose.cursor, "first\n".len());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.compose.as_ref().unwrap().text, "first\n\nlast");
+    }
+
+    #[test]
+    fn discard_requires_confirmation_and_clears_text_only_on_yes() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('c'));
+        app.paste("Discard 👨‍👩‍👧‍👦");
+        for cancel in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('q')] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+            assert!(app.compose.as_ref().unwrap().stage == Stage::ConfirmDiscard);
+            let text = frame_text(&mut app);
+            assert!(text.contains("DISCARD DRAFT?"), "{text}");
+            press(&mut app, cancel);
+            let compose = app.compose.as_ref().unwrap();
+            assert!(compose.stage == Stage::Editing);
+            assert_eq!(compose.text, "Discard 👨‍👩‍👧‍👦");
+        }
+        let text = frame_text(&mut app);
+        assert!(text.contains("ctrl-x discard…"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.compose.is_none());
+        assert!(!app.drafts.contains_key("19:launch@thread.v2"));
+        assert!(app.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn composer_overflow_indicators_follow_the_cursor_and_keep_send_intact() {
+        let mut app = demo_app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('c'));
+        let draft = "r1\nr2\nr3\nr4\nr5\nr6\nr7\nr8";
+        app.paste(draft);
+        app.compose.as_mut().unwrap().cursor = "r1\nr2\nr3\nr4\nr5\n".len();
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("↑ 1 more"), "{text}");
+        assert!(text.contains("↓ 2 more"), "{text}");
+        assert_eq!(app.compose.as_ref().unwrap().text, draft);
+
+        press(&mut app, KeyCode::Home);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(!text.contains("↑ 1 more"), "{text}");
+        assert!(text.contains("↓ 3 more"), "{text}");
+
+        press(&mut app, KeyCode::End);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("↑ 3 more"), "{text}");
+        assert!(!text.contains("↓ 3 more"), "{text}");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.compose.is_none());
+        assert_eq!(
+            app.threads["19:launch@thread.v2"].items[0]["body"]["content"],
+            draft
+        );
+    }
+
+    #[test]
     fn sending_ignores_extra_keys_and_paste_and_failure_keeps_the_draft() {
         let mut app = demo_app();
         app.open_selected();
@@ -4614,8 +6103,12 @@ mod tests {
         type_text(&mut app, "one copy");
         let chat = app.compose.as_ref().unwrap().chat.clone();
         let before = app.threads[&chat].items.len();
-        app.pending_sends
-            .insert(chat.clone(), "100000000000000001".into());
+        app.pending_sends.insert(
+            chat.clone(),
+            PendingSend {
+                id: Some("100000000000000001".into()),
+            },
+        );
         app.apply(Outcome::Sent {
             chat: chat.clone(),
             result: Err(AppError::Unconfirmed("may arrive".into())),
@@ -4650,7 +6143,12 @@ mod tests {
         type_text(&mut app, "once");
         let chat = app.compose.as_ref().unwrap().chat.clone();
         let id = "100000000000000001".to_string();
-        app.pending_sends.insert(chat.clone(), id.clone());
+        app.pending_sends.insert(
+            chat.clone(),
+            PendingSend {
+                id: Some(id.clone()),
+            },
+        );
         app.apply(Outcome::Sent {
             chat: chat.clone(),
             result: Err(AppError::Unconfirmed("uncertain".into())),
@@ -4725,6 +6223,7 @@ mod tests {
             result: Ok(demo_messages(&selected, &app.now)),
             chat: selected,
             older: false,
+            current_generation: None,
         });
         assert_eq!(
             app.threads.len(),

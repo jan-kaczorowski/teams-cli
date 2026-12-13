@@ -1,7 +1,8 @@
 //! Human text views for chats and messages, shared by the Graph and desktop backends.
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::graph::Page;
 use crate::recording::Scan;
@@ -91,7 +92,7 @@ impl ChatRow {
 }
 
 /// A conversation laid out oldest first, before wrapping to a width.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     Day(String),
     Sender {
@@ -103,19 +104,35 @@ pub enum Entry {
     Text(String),
 }
 
-pub fn conversation(items: &[Value], view: &View, viewer: Option<&str>) -> Vec<Entry> {
-    let mut items: Vec<(Option<Zoned>, &Value)> = items
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageBlock {
+    pub id: Option<String>,
+    pub source_index: usize,
+    pub sender: String,
+    pub preview: String,
+    pub selectable: bool,
+    pub entries: Vec<Entry>,
+}
+
+pub fn conversation_blocks(
+    items: &[Value],
+    view: &View,
+    viewer: Option<&str>,
+) -> Vec<MessageBlock> {
+    let mut items: Vec<(Option<Zoned>, usize, &Value)> = items
         .iter()
-        .filter(|m| matches!(str_at(m, &["messageType"]), None | Some("message")))
-        .map(|m| (view.local(&m["createdDateTime"]), m))
+        .enumerate()
+        .filter(|(_, m)| matches!(str_at(m, &["messageType"]), None | Some("message")))
+        .map(|(index, m)| (view.local(&m["createdDateTime"]), index, m))
         .collect();
     // Services list newest first; a conversation reads oldest first.
-    items.sort_by_key(|(at, _)| at.as_ref().map(Zoned::timestamp));
-    let mut entries = Vec::new();
+    items.sort_by_key(|(at, _, _)| at.as_ref().map(Zoned::timestamp));
+    let mut blocks = Vec::new();
     let mut last: Option<(String, Zoned)> = None;
-    for (at, message) in items {
+    for (at, source_index, message) in items {
         let name = sender_name(message, viewer);
         let own = viewer.is_some() && str_at(message, &["from", "user", "id"]) == viewer;
+        let mut entries = Vec::new();
         if let Some(at) = &at {
             let new_day = last
                 .as_ref()
@@ -138,18 +155,51 @@ pub fn conversation(items: &[Value], view: &View, viewer: Option<&str>) -> Vec<E
                     own,
                 });
             }
-            last = Some((name, at.clone()));
+            last = Some((name.clone(), at.clone()));
         } else {
             entries.push(Entry::Sender {
-                name,
+                name: name.clone(),
                 time: None,
                 own,
             });
             last = None;
         }
-        entries.extend(message_text(message).lines().map(|l| Entry::Text(l.into())));
+        let text = message_text(message);
+        entries.extend(text.lines().map(|l| Entry::Text(l.into())));
+        let preview = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let deleted =
+            message["deleted"].as_bool() == Some(true) || message["deletedDateTime"].is_string();
+        let id = message["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(String::from);
+        let selectable = !deleted && id.is_some();
+        blocks.push(MessageBlock {
+            id,
+            source_index,
+            sender: name,
+            preview: if preview.is_empty() {
+                "[attachment or no text]".into()
+            } else {
+                preview
+            },
+            selectable,
+            entries,
+        });
     }
-    entries
+    blocks
+}
+
+pub fn conversation(items: &[Value], view: &View, viewer: Option<&str>) -> Vec<Entry> {
+    conversation_blocks(items, view, viewer)
+        .into_iter()
+        .flat_map(|block| block.entries)
+        .collect()
 }
 
 pub fn chats(page: &Page, view: &View, continuation: &str) -> String {
@@ -609,13 +659,13 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
     }
     let mut out = String::new();
     let mut used = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
+    for grapheme in text.graphemes(true) {
+        let w = grapheme.width();
         if used + w + 1 > width {
             break;
         }
         used += w;
-        out.push(c);
+        out.push_str(grapheme);
     }
     out.push('…');
     out
@@ -649,16 +699,21 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 continue;
             }
             let mut head = String::new();
-            let mut tail = word.chars();
-            while let Some(c) = tail.clone().next() {
-                if head.width() + c.width().unwrap_or(0) > room {
+            let mut split = 0;
+            for (index, grapheme) in word.grapheme_indices(true) {
+                if head.width() + grapheme.width() > room {
                     break;
                 }
-                head.push(c);
-                tail.next();
+                head.push_str(grapheme);
+                split = index + grapheme.len();
+            }
+            if split == 0 {
+                let grapheme = word.graphemes(true).next().expect("a word is not empty");
+                head.push_str(grapheme);
+                split = grapheme.len();
             }
             lines.push(head);
-            word = tail.collect();
+            word = word[split..].to_string();
         }
     }
     if !line.is_empty() || lines.is_empty() {
@@ -782,6 +837,27 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_and_truncation_never_split_graphemes() {
+        let family = "👨‍👩‍👧‍👦";
+        let mixed = format!("start 👍🏽 🇵🇱 e\u{301} {family} <3 end");
+        for width in [10, 11, 12, 20] {
+            let lines = wrap(&mixed, width);
+            assert!(lines.iter().all(|line| !line.is_empty()));
+            assert!(lines.iter().all(|line| !line.contains('\u{fffd}')));
+            assert_eq!(
+                lines
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                mixed
+            );
+        }
+        assert_eq!(truncate(&format!("x{family}yz"), 3), "x…");
+        assert_eq!(truncate(&format!("x{family}yz"), 4), format!("x{family}…"));
+    }
+
+    #[test]
     fn html_becomes_readable_text() {
         let html = r#"<div><blockquote itemtype="http://schema.skype.com/Reply"><strong>Ann</strong><p>old  point</p></blockquote><p>Hi <at id="0">Bob</at>,&nbsp;5 &lt; 6 &amp; &#x1F600;</p><ul><li>one</li><li>two</li></ul><emoji alt="🙂" title="Smile"></emoji><img src="x"><br><style>p{}</style></div><p>a<br><br>b</p><p>c</p>"#;
         assert_eq!(
@@ -811,6 +887,39 @@ mod tests {
         assert_eq!(
             message_text(&json!({"body": {"contentType": "html", "content": content}})),
             "Use & and A literally"
+        );
+    }
+
+    #[test]
+    fn conversation_blocks_retain_identity_without_changing_flat_output() {
+        let messages = vec![
+            json!({"id":"new","messageType":"message","createdDateTime":"2026-10-13T10:00:00Z",
+                "from":{"user":{"displayName":"Ann"}},"body":{"contentType":"text","content":"newer"}}),
+            json!({"id":"old","messageType":"message","createdDateTime":"2026-10-12T10:00:00Z",
+                "from":{"user":{"displayName":"Bob"}},"body":{"contentType":"text","content":"older"}}),
+            json!({"id":"deleted","messageType":"message","deleted":true,
+                "createdDateTime":"2026-10-11T10:00:00Z","body":{"contentType":"text","content":""}}),
+        ];
+        let blocks = conversation_blocks(&messages, &view(), None);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].id.as_deref(), Some("deleted"));
+        assert!(!blocks[0].selectable);
+        assert_eq!(blocks[0].preview, "(message deleted)");
+        assert_eq!(blocks[1].id.as_deref(), Some("old"));
+        assert_eq!(blocks[1].source_index, 1);
+        assert_eq!(blocks[2].preview, "newer");
+        assert!(
+            blocks[1]
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Day(_)))
+        );
+        assert_eq!(
+            conversation(&messages, &view(), None),
+            blocks
+                .into_iter()
+                .flat_map(|block| block.entries)
+                .collect::<Vec<_>>()
         );
     }
 

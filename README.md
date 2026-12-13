@@ -140,21 +140,27 @@ chat every 3 seconds and the list every 15, on Graph every 15 seconds and every 
 whether it can send (`✎ can send` or `read-only`), a status dot (`● live`, or
 `● stale since` the last good read while refreshes fail), and your chat and unread
 counts. Narrow terminals show one
-pane at a time, and `NO_COLOR` is respected.
+pane at a time, and `NO_COLOR` is respected. A `▶` heading marks the focused pane
+even without color.
 
 | Key | Action |
 | --- | --- |
-| `↑`/`↓`, `j`/`k` | Move through chats or search results, or scroll the open conversation |
+| `↑`/`↓`, `j`/`k` | Move through chats or search results, or select whole message entries in the open conversation |
 | `enter`, `→` / `esc`, `←` | Open a chat / return to the list |
 | `tab` | Switch between the list and the conversation |
 | `pgup`/`pgdn`, `g`/`G` | Page, or jump to the oldest/newest message |
 | `o` | Load older messages in the open chat |
 | `/` | Filter chats by name or last message |
-| `s` | Search all chat messages with live results; `j`/`k` navigate and `enter` opens the containing chat |
-| `c` | Write a message in the open chat (`enter` to send, `ctrl-j` or `alt-enter` for a new line, `esc` to close and keep the draft) |
+| `s` | Search all chat messages with live results; `tab` switches between query and results focus, `j`/`k` insert text in the query or navigate results, other text or backspace in results returns to query editing, and `enter` searches immediately or opens the selected chat |
+| `c` | Write a message in the open chat (`enter` to send, `ctrl-j` or `alt-enter` for a new line, `esc` or `ctrl-c` to close and keep the draft) |
+| `ctrl-w`, `alt-backspace` | Delete the previous word and adjacent whitespace on the current composer line |
+| `ctrl-u`, `ctrl-k` | Delete from the cursor to the start/end of the current composer line |
+| `ctrl-x` | Ask for confirmation, then discard the draft and close the composer; any other key cancels |
 | `r` | Refresh now |
-| `?` | Show every key |
-| `q` | Quit |
+| `?` | Show every key; in help, `j`/`k` or arrows scroll, `pgup`/`pgdn` page, `g`/`G` or `home`/`end` jump, and `esc`, `?`, `q` or `enter` closes |
+| `q`, `ctrl-c` outside the composer | Quit immediately with no unsent work; otherwise ask for confirmation (`y` quits, any other key cancels) |
+
+Within a conversation, `j`/`k` and the arrow keys move by whole message entries and reveal each entry without splitting it across navigation steps. `pgup`/`pgdn` and the mouse wheel remain line-oriented reading controls and do not change the current entry.
 
 The mouse works too: the wheel scrolls whichever pane is under the pointer (older
 messages load when you scroll past the top of a chat), and a click opens a chat or
@@ -165,10 +171,18 @@ The TUI works with both the Graph and desktop backends. It sends only on a profi
 that allows writes (Graph without `read_only`, or desktop created with `--allow-send`),
 and pressing `enter` sends directly; writability is checked again before every send.
 Use `ctrl-j` or `alt-enter` for a new line. Multiline pastes stay in the draft until
-you press `enter` (in terminals supporting bracketed paste). Like `messages send`,
-a send is never retried: if it fails, the draft is kept, the chat reloads so you can
-see whether it arrived, and nothing is resent until you press `enter` again.
-Drafts live in memory only.
+you press `enter` (in terminals supporting bracketed paste). Unicode emoji and ASCII
+emoticons are preserved, and cursor movement, deletion, wrapping and previews keep
+compound emoji graphemes intact. When more than five visual rows are present, moving
+the cursor scrolls the composer implicitly and `↑ N more` / `↓ N more` show how many
+rows are hidden.
+
+Like `messages send`, a send is never retried: if it fails, the draft is kept, the chat
+reloads so you can see whether it arrived, and nothing is resent until you explicitly
+confirm it. Drafts live in memory only. Quitting with a nonblank draft or pending send
+first shows how many chats are affected and warns that those memory-only drafts will be
+lost; `y` confirms and `esc`, `n`, or any other ordinary key cancels. Pending sends are
+never automatically retried or resolved by quitting.
 
 The TUI is also the recovery path: an unconfigured profile, missing credential,
 expired refresh session, or Microsoft `401` opens a focused connection screen.

@@ -49,6 +49,7 @@ toml = "1.2"
 url = "2.5.9"
 jiff = "0.2"
 unicode-width = "0.2"
+unicode-segmentation = "1.13"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
